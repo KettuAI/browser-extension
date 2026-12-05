@@ -1,5 +1,7 @@
 # Kettu Browser Connector
 
+**English** · [简体中文](./README.zh-CN.md)
+
 Official Manifest V3 browser extension for Chrome, Microsoft Edge, Brave, Arc, Vivaldi, and Chromium that connects your desktop browser to the local Kettu desktop app over Native Messaging (`sh.kettu.browser`).
 
 ## Highlights

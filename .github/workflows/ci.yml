@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build:store
+      - run: pnpm build:dev
+      - name: Verify store manifest omits dev key
+        run: |
+          unzip -p dist-store/kettu-browser-connector-*-chrome.zip manifest.json | node -e '
+            const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            if ("key" in m) throw new Error("Store manifest must not include dev key");
+            if (m.host_permissions) throw new Error("Manifest must not request host_permissions");
+            console.log("Store manifest verified:", m.version, m.permissions.join(","));
+          '
