@@ -1,4 +1,5 @@
 node_modules/
 dist/
+dist-release/
 dist-store/
 .DS_Store

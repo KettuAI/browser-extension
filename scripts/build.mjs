@@ -1,8 +1,9 @@
 // Builds the Kettu MV3 browser extension for Chrome and Edge.
 // Modes:
-//   --dev   (default) includes the deterministic local-dev public key so unpacked loads keep
-//           the stable ID trusted by Kettu's Native Messaging host manifest.
-//   --store strips the "key" field and packages Chrome Web Store & Edge Add-ons zip archives.
+//   --dev     (default) includes the deterministic public key with sourcemaps for local dev.
+//   --release builds minified unpacked-install zips WITH the deterministic public key so direct
+//             downloads loaded via "Load unpacked" keep the trusted Native Messaging ID.
+//   --store   strips the "key" field and packages a zip for Chrome Web Store / Edge Add-ons upload.
 
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -15,6 +16,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
 const args = new Set(process.argv.slice(2))
 const isStore = args.has('--store')
+const isRelease = args.has('--release')
+const isProductionBundle = isStore || isRelease
 
 // Public SPKI key for unpacked local development only (no private key is stored anywhere).
 // Derived extension ID: icabonnjfbldjdjdlidaagfclkhgakhe
@@ -72,8 +75,8 @@ async function bundleTo(outDir, includeDevKey) {
     format: 'esm',
     platform: 'browser',
     target: 'chrome116',
-    sourcemap: !isStore,
-    minify: isStore,
+    sourcemap: !isProductionBundle,
+    minify: isProductionBundle,
     define: {
       __KETTU_EXT_VERSION__: JSON.stringify(pkg.version),
     },
@@ -90,15 +93,24 @@ async function bundleTo(outDir, includeDevKey) {
 
 const distDir = path.join(root, 'dist')
 await bundleTo(distDir, !isStore)
-console.log(`Built ${isStore ? 'store' : 'dev'} extension -> ${distDir}`)
+console.log(`Built ${isStore ? 'store' : isRelease ? 'release' : 'dev'} extension -> ${distDir}`)
+
+if (isRelease) {
+  const releaseDir = path.join(root, 'dist-release')
+  mkdirSync(releaseDir, { recursive: true })
+  for (const target of ['chrome', 'edge']) {
+    const zipPath = path.join(releaseDir, `kettu-browser-connector-${pkg.version}-${target}.zip`)
+    rmSync(zipPath, { force: true })
+    execFileSync('zip', ['-qr', zipPath, '.'], { cwd: distDir, stdio: 'inherit' })
+    console.log(`Packaged direct-install ${target} archive -> ${zipPath}`)
+  }
+}
 
 if (isStore) {
   const storeDir = path.join(root, 'dist-store')
   mkdirSync(storeDir, { recursive: true })
-  for (const target of ['chrome', 'edge']) {
-    const zipPath = path.join(storeDir, `kettu-browser-connector-${pkg.version}-${target}.zip`)
-    rmSync(zipPath, { force: true })
-    execFileSync('zip', ['-qr', zipPath, '.'], { cwd: distDir, stdio: 'inherit' })
-    console.log(`Packaged ${target} archive -> ${zipPath}`)
-  }
+  const zipPath = path.join(storeDir, `kettu-browser-connector-${pkg.version}-store.zip`)
+  rmSync(zipPath, { force: true })
+  execFileSync('zip', ['-qr', zipPath, '.'], { cwd: distDir, stdio: 'inherit' })
+  console.log(`Packaged store upload archive -> ${zipPath}`)
 }
