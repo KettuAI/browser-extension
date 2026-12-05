@@ -1,0 +1,422 @@
+// 1:1 Kettu Extension Popup controller supporting all 4 live states (Ready, Agent Acting,
+// User Took Over / Asks, and Disconnected Diagnostics) in English and Simplified Chinese.
+
+import type { PopupRequest, PopupSnapshot } from '../shared/protocol'
+
+const isZh = (chrome.i18n?.getUILanguage?.() || navigator.language || '').toLowerCase().startsWith('zh')
+
+const copy = isZh
+  ? {
+      connected: '已连接',
+      debugging: '调试已挂载',
+      youTookOver: '你接管了',
+      asksYou: '需要你操作',
+      disconnected: '未连接',
+      connecting: '连接中…',
+      shareTab: '共享此标签给 Kettu',
+      sharedTab: '已共享给当前会话（点击收回）',
+      inKettuGroup: '已属于 Kettu 标签组',
+      kettuGroupLabel: 'Kettu 橙色标签组',
+      activeTabs: (n: number) => `${n} 个标签活跃`,
+      agentOperating: (agent: string) => `${agent} 正在操作此标签`,
+      clickAutoTakeOver: '直接点击网页任意位置也会自动接管',
+      takeOver: '接管控制',
+      detach: '断开调试',
+      idleHint: (sec: number) => `空闲 ${sec} 秒后自动断开调试`,
+      idleManual: '手动断开调试',
+      youWaiting: (agent: string) => `你已接管 · ${agent} 在等`,
+      youHint: '智能体已暂停全部输入操作，完成你的操作后点击下方按钮即可无缝继续。',
+      handBack: (agent: string) => `交还给 ${agent}`,
+      revokeShare: '收回共享',
+      offlineTitle: '未检测到运行中的 Kettu 桌面端',
+      offlineSub: '启动 Kettu 后扩展会通过本机 Native Messaging 自动重连，不会上传任何浏览数据。',
+      openDesktop: '打开 Kettu 桌面应用',
+      openKettu: '打开 Kettu',
+      viewSession: '查看对话',
+      retry: '重试连接',
+      renameTitle: '重命名 Profile',
+      protectedPage: '浏览器内部页面无法共享',
+    }
+  : {
+      connected: 'Connected',
+      debugging: 'Debugger attached',
+      youTookOver: 'You took over',
+      asksYou: 'Needs your help',
+      disconnected: 'Disconnected',
+      connecting: 'Connecting…',
+      shareTab: 'Share this tab with Kettu',
+      sharedTab: 'Shared with Kettu (click to revoke)',
+      inKettuGroup: 'In Kettu tab group',
+      kettuGroupLabel: 'Kettu orange tab group',
+      activeTabs: (n: number) => `${n} active ${n === 1 ? 'tab' : 'tabs'}`,
+      agentOperating: (agent: string) => `${agent} is using this tab`,
+      clickAutoTakeOver: 'Clicking anywhere on the page also takes over immediately',
+      takeOver: 'Take over',
+      detach: 'Detach',
+      idleHint: (sec: number) => `Auto-detaches after ${sec}s idle`,
+      idleManual: 'Manual detach',
+      youWaiting: (agent: string) => `You took over · ${agent} is waiting`,
+      youHint: 'The agent has paused all input. Finish your step and hand back to continue.',
+      handBack: (agent: string) => `Hand back to ${agent}`,
+      revokeShare: 'Revoke share',
+      offlineTitle: 'Kettu desktop is not running',
+      offlineSub: 'Start Kettu desktop and this extension reconnects automatically over local Native Messaging.',
+      openDesktop: 'Open Kettu Desktop',
+      openKettu: 'Open Kettu',
+      viewSession: 'View chat',
+      retry: 'Retry',
+      renameTitle: 'Rename profile',
+      protectedPage: 'Browser internal pages cannot be shared',
+    }
+
+function send(req: PopupRequest): Promise<unknown> {
+  return chrome.runtime.sendMessage(req)
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs?: { className?: string; text?: string; title?: string },
+  ...children: Array<Node | string | null | undefined>
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag)
+  if (attrs?.className) node.className = attrs.className
+  if (attrs?.text !== undefined) node.textContent = attrs.text
+  if (attrs?.title !== undefined) node.title = attrs.title
+  for (const child of children) {
+    if (child == null) continue
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child)
+  }
+  return node
+}
+
+function turnDots(): HTMLElement {
+  const grid = el('span', { className: 'turn-dots' })
+  for (let i = 0; i < 9; i++) {
+    grid.appendChild(document.createElement('i'))
+  }
+  return grid
+}
+
+function shortenUrl(raw: string): string {
+  try {
+    const u = new URL(raw)
+    return `${u.host}${u.pathname === '/' ? '' : u.pathname}`
+  } catch {
+    return raw || 'about:blank'
+  }
+}
+
+function isShareableUrl(url: string): boolean {
+  return url.startsWith('http://') || url.startsWith('https://')
+}
+
+let editingProfile = false
+
+function renderHead(badgeText: string, badgeClass: string, dotClass?: string): HTMLElement {
+  const img = document.createElement('img')
+  img.src = 'icons/32.png'
+  img.alt = 'Kettu'
+  const brand = el('div', { className: 'pop-brand' }, img, el('span', { text: 'Kettu' }))
+  const badge = el('span', { className: `k-badge ${badgeClass}` })
+  if (dotClass) badge.appendChild(el('span', { className: `k-dot ${dotClass}` }))
+  badge.append(badgeText)
+  return el('div', { className: 'pop-head' }, brand, badge)
+}
+
+function renderFoot(snap: PopupSnapshot, rightLabel: string, onRight: () => void, leftOverride?: string): HTMLElement {
+  const left = el('span', { className: 'row-flex', title: snap.profileName })
+  left.style.gap = '6px'
+
+  if (leftOverride) {
+    left.append(el('span', { className: 'truncate', text: leftOverride }))
+  } else if (editingProfile) {
+    const input = document.createElement('input')
+    input.className = 'profile-input'
+    input.value = snap.profileName
+    const commit = async () => {
+      editingProfile = false
+      const next = (await send({ type: 'popup:renameProfile', profileName: input.value })) as PopupSnapshot
+      render(next)
+    }
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') void commit()
+      if (e.key === 'Escape') {
+        editingProfile = false
+        void refresh()
+      }
+    })
+    input.addEventListener('blur', () => void commit())
+    left.append(input)
+    queueMicrotask(() => input.focus())
+  } else {
+    left.append(el('span', { className: 'truncate', text: snap.profileName }))
+    const editBtn = el('button', { className: 'k-icon-btn', text: '✎', title: copy.renameTitle })
+    editBtn.type = 'button'
+    editBtn.addEventListener('click', () => {
+      editingProfile = true
+      render(snap)
+    })
+    left.append(editBtn)
+  }
+
+  const rightBtn = el('button', { className: 'k-btn k-btn--ghost', text: rightLabel })
+  rightBtn.type = 'button'
+  rightBtn.addEventListener('click', onRight)
+  return el('div', { className: 'pop-foot' }, left, rightBtn)
+}
+
+function renderSiteRow(snap: PopupSnapshot, subtitle?: string): HTMLElement {
+  const tab = snap.currentTab
+  const iconWrap = el('span', { className: 'site-icon' })
+  if (tab?.favIconUrl && (tab.favIconUrl.startsWith('http') || tab.favIconUrl.startsWith('data:'))) {
+    const img = document.createElement('img')
+    img.src = tab.favIconUrl
+    img.alt = ''
+    iconWrap.append(img)
+  } else {
+    iconWrap.textContent = '🌐'
+  }
+  const textBox = el('div')
+  textBox.style.flex = '1'
+  textBox.style.minWidth = '0'
+  textBox.append(
+    el('div', { className: 'pop-title truncate', text: tab?.title || 'Untitled' }),
+    el('div', {
+      className: subtitle ? 'pop-sub truncate' : 'pop-url mono truncate',
+      text: subtitle ?? shortenUrl(tab?.url ?? ''),
+    }),
+  )
+  const row = el('div', { className: 'row-flex' }, iconWrap, textBox)
+  row.style.gap = '9px'
+  return row
+}
+
+function render(snap: PopupSnapshot): void {
+  const root = document.getElementById('app')
+  if (!root) return
+  root.textContent = ''
+
+  const agentName = snap.desktop.agentName || 'Agent'
+  const tab = snap.currentTab
+  const tabId = tab?.tabId ?? null
+  const isCurrentControlled =
+    tabId !== null &&
+    (snap.desktop.activeTabId === tabId ||
+      snap.attachedTabIds.includes(tabId) ||
+      snap.desktop.ownedTabIds.includes(tabId) ||
+      snap.desktop.sharedTabIds.includes(tabId))
+
+  // State 4: Disconnected / Kettu desktop not running.
+  if (!snap.connected) {
+    root.append(
+      renderHead(
+        snap.connecting ? copy.connecting : copy.disconnected,
+        'k-badge--muted',
+        'k-dot--off',
+      ),
+    )
+    const body = el('div', { className: 'pop-body' })
+    const info = el(
+      'div',
+      undefined,
+      el('div', { className: 'pop-title', text: copy.offlineTitle }),
+      el('p', { className: 'pop-sub', text: copy.offlineSub }),
+    )
+    info.children[1].setAttribute('style', 'margin-top:4px')
+
+    const openBtn = el('button', { className: 'k-btn k-btn--primary', text: copy.openDesktop })
+    openBtn.type = 'button'
+    openBtn.style.width = '100%'
+    openBtn.addEventListener('click', () => {
+      void chrome.tabs.create({ url: 'kettu://open' }).catch(() => {})
+    })
+
+    const diag = el(
+      'div',
+      { className: 'pop-diag' },
+      el('span', { text: `host: ${snap.hostName}${snap.hostVersion ? ` (v${snap.hostVersion})` : ''}` }),
+      el('span', { text: `ipc: ${snap.ipcPath} · offline` }),
+      snap.lastError ? el('span', { text: `err: ${snap.lastError}` }) : null,
+    )
+
+    body.append(info, openBtn, diag)
+    root.append(
+      body,
+      renderFoot(
+        snap,
+        copy.retry,
+        () => void send({ type: 'popup:reconnect' }).then((next) => render(next as PopupSnapshot)),
+        `Kettu Connector v${snap.extensionVersion}`,
+      ),
+    )
+    return
+  }
+
+  // State 2: Agent actively operating this tab.
+  if (snap.desktop.controlKind === 'agent' && isCurrentControlled && tabId !== null) {
+    root.append(renderHead(copy.debugging, 'k-badge--fox'))
+    const body = el('div', { className: 'pop-body' })
+    const statusBar = el(
+      'div',
+      { className: 'pop-status-bar pop-status-bar--agent' },
+      turnDots(),
+      el('span', { className: 'truncate', text: copy.agentOperating(agentName) }),
+    )
+    const actions = el('div', { className: 'row-flex' })
+    actions.style.gap = '8px'
+
+    const takeOverBtn = el('button', { className: 'k-btn k-btn--secondary', text: copy.takeOver })
+    takeOverBtn.type = 'button'
+    takeOverBtn.style.flex = '1'
+    takeOverBtn.addEventListener('click', () => {
+      void send({ type: 'popup:takeOver', tabId }).then(() => refresh())
+    })
+
+    const detachBtn = el('button', { className: 'k-btn k-btn--danger', text: copy.detach })
+    detachBtn.type = 'button'
+    detachBtn.style.flex = '1'
+    detachBtn.addEventListener('click', () => {
+      void send({ type: 'popup:detachTab', tabId }).then(() => refresh())
+    })
+
+    actions.append(takeOverBtn, detachBtn)
+    body.append(statusBar, renderSiteRow(snap, copy.clickAutoTakeOver), actions)
+
+    const idleLabel =
+      snap.desktop.idleDetachMs && snap.desktop.idleDetachMs > 0
+        ? copy.idleHint(Math.round(snap.desktop.idleDetachMs / 1000))
+        : copy.idleManual
+
+    root.append(
+      body,
+      renderFoot(snap, copy.viewSession, () => void send({ type: 'popup:focusKettu' }), idleLabel),
+    )
+    return
+  }
+
+  // State 3: User took over / agent asking user for a step.
+  if ((snap.desktop.controlKind === 'you' || snap.desktop.controlKind === 'asks') && isCurrentControlled) {
+    const isAsks = snap.desktop.controlKind === 'asks'
+    root.append(
+      renderHead(
+        isAsks ? copy.asksYou : copy.youTookOver,
+        isAsks ? 'k-badge--asks' : 'k-badge--blue',
+      ),
+    )
+    const body = el('div', { className: 'pop-body' })
+    const bar = el(
+      'div',
+      { className: `pop-status-bar ${isAsks ? 'pop-status-bar--asks' : 'pop-status-bar--you'}` },
+      el('span', {
+        className: 'truncate',
+        text: isAsks ? snap.desktop.controlReason || copy.asksYou : copy.youWaiting(agentName),
+      }),
+    )
+    const actions = el('div', { className: 'row-flex' })
+    actions.style.gap = '8px'
+
+    const handBackBtn = el('button', {
+      className: 'k-btn k-btn--ink',
+      text: copy.handBack(agentName),
+    })
+    handBackBtn.type = 'button'
+    handBackBtn.style.flex = '1.2'
+    handBackBtn.addEventListener('click', () => {
+      void send({ type: 'popup:handBack', tabId: tabId ?? undefined }).then(() => refresh())
+    })
+    actions.append(handBackBtn)
+
+    if (tabId !== null && snap.desktop.sharedTabIds.includes(tabId)) {
+      const revokeBtn = el('button', { className: 'k-btn k-btn--secondary', text: copy.revokeShare })
+      revokeBtn.type = 'button'
+      revokeBtn.style.flex = '0.8'
+      revokeBtn.addEventListener('click', () => {
+        void send({ type: 'popup:revokeTab', tabId }).then(() => refresh())
+      })
+      actions.append(revokeBtn)
+    }
+
+    body.append(bar, el('p', { className: 'pop-sub', text: copy.youHint }), actions)
+    root.append(
+      body,
+      renderFoot(
+        snap,
+        copy.openKettu,
+        () => void send({ type: 'popup:focusKettu' }),
+        snap.desktop.sessionTitle ? `${snap.profileName} · ${snap.desktop.sessionTitle}` : undefined,
+      ),
+    )
+    return
+  }
+
+  // State 1: Connected & Ready (one-click share / revoke current tab).
+  const sessionSuffix = snap.desktop.sessionTitle ? ` · ${snap.desktop.sessionTitle}` : ''
+  root.append(renderHead(`${copy.connected}${sessionSuffix}`, 'k-badge--green', 'k-dot--live'))
+
+  const body = el('div', { className: 'pop-body' })
+  if (tab && tabId !== null) {
+    const card = el('div', { className: 'pop-page-card' }, renderSiteRow(snap))
+    const isShared = snap.desktop.sharedTabIds.includes(tabId)
+    const isOwned = tab.inKettuGroup || snap.desktop.ownedTabIds.includes(tabId)
+    const shareable = isShareableUrl(tab.url)
+
+    const actionBtn = el('button', {
+      className: `k-btn ${isShared || isOwned ? 'k-btn--secondary' : 'k-btn--primary'}`,
+      text: !shareable
+        ? copy.protectedPage
+        : isOwned
+          ? copy.inKettuGroup
+          : isShared
+            ? copy.sharedTab
+            : copy.shareTab,
+    })
+    actionBtn.type = 'button'
+    actionBtn.style.width = '100%'
+    actionBtn.disabled = !shareable || isOwned
+    if (shareable && !isOwned) {
+      actionBtn.addEventListener('click', () => {
+        const req: PopupRequest = isShared
+          ? { type: 'popup:revokeTab', tabId }
+          : { type: 'popup:shareTab', tabId }
+        void send(req).then(() => setTimeout(() => void refresh(), 120))
+      })
+    }
+    card.append(actionBtn)
+    body.append(card)
+  }
+
+  const groupRow = el('div', { className: 'row-flex' })
+  groupRow.style.justifyContent = 'space-between'
+  groupRow.style.fontSize = '12px'
+  groupRow.style.padding = '0 2px'
+  const groupLeft = el(
+    'span',
+    { className: 'row-flex' },
+    el('span', { className: 'k-dot k-dot--fox' }),
+    el('span', { text: copy.kettuGroupLabel }),
+  )
+  groupLeft.style.gap = '6px'
+  groupLeft.style.color = 'var(--muted)'
+  const groupRight = el('span', { text: copy.activeTabs(snap.kettuGroupTabCount) })
+  groupRight.style.fontWeight = '500'
+  groupRow.append(groupLeft, groupRight)
+
+  body.append(groupRow)
+  root.append(body, renderFoot(snap, copy.openKettu, () => void send({ type: 'popup:focusKettu' })))
+}
+
+async function refresh(): Promise<void> {
+  try {
+    const snap = (await send({ type: 'popup:getSnapshot' })) as PopupSnapshot
+    render(snap)
+  } catch {
+    // Service worker starting up; retry once shortly.
+    setTimeout(() => {
+      void send({ type: 'popup:getSnapshot' })
+        .then((snap) => render(snap as PopupSnapshot))
+        .catch(() => {})
+    }, 250)
+  }
+}
+
+void refresh()

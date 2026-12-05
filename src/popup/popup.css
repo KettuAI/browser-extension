@@ -1,0 +1,423 @@
+/* 1:1 Kettu Chrome/Edge Extension Popup (344px, Light & Dark theme-aware). */
+
+:root {
+  color-scheme: light dark;
+  --panel: #ffffff;
+  --bg-sidebar: #f6f6f7;
+  --bg-hover: #f0f0f2;
+  --line: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.12);
+  --ink: #0f172a;
+  --muted: #525866;
+  --faint: #868c98;
+  --fox: #f2581b;
+  --fox-hover: #df4d14;
+  --fox-soft: rgba(242, 88, 27, 0.1);
+  --fox-border: rgba(242, 88, 27, 0.24);
+  --fox-ink: #b83b0a;
+  --live: #16a34a;
+  --live-soft: rgba(22, 163, 74, 0.12);
+  --live-ink: #15803d;
+  --you: #0284c7;
+  --you-soft: rgba(2, 132, 199, 0.11);
+  --you-border: rgba(2, 132, 199, 0.26);
+  --you-ink: #0369a1;
+  --asks: #d97706;
+  --asks-soft: rgba(217, 119, 6, 0.12);
+  --asks-border: rgba(217, 119, 6, 0.28);
+  --asks-ink: #b45309;
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --danger-border: rgba(220, 38, 38, 0.24);
+  --btn-ink-bg: #111827;
+  --btn-ink-fg: #ffffff;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --panel: #191a1d;
+    --bg-sidebar: #222328;
+    --bg-hover: #2c2d33;
+    --line: rgba(255, 255, 255, 0.08);
+    --border-default: rgba(255, 255, 255, 0.12);
+    --ink: #f3f4f6;
+    --muted: #a1a7b3;
+    --faint: #737985;
+    --fox-soft: rgba(242, 88, 27, 0.16);
+    --fox-border: rgba(242, 88, 27, 0.34);
+    --fox-ink: #ff8a5b;
+    --live-soft: rgba(34, 197, 94, 0.16);
+    --live-ink: #4ade80;
+    --you-soft: rgba(56, 189, 248, 0.15);
+    --you-border: rgba(56, 189, 248, 0.32);
+    --you-ink: #38bdf8;
+    --asks-soft: rgba(245, 158, 11, 0.15);
+    --asks-border: rgba(245, 158, 11, 0.34);
+    --asks-ink: #fbbf24;
+    --danger-soft: rgba(239, 68, 68, 0.16);
+    --danger-border: rgba(239, 68, 68, 0.34);
+    --danger: #f87171;
+    --btn-ink-bg: #f3f4f6;
+    --btn-ink-fg: #111827;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 344px;
+  background: var(--panel);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ext-popup {
+  width: 344px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+
+.pop-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.pop-brand img {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: block;
+}
+
+.pop-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.pop-page-card {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--bg-sidebar);
+  box-shadow: inset 0 0 0 1px var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pop-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.pop-status-bar--agent {
+  background: var(--fox-soft);
+  color: var(--fox-ink);
+  box-shadow: inset 0 0 0 1px var(--fox-border);
+}
+
+.pop-status-bar--you {
+  background: var(--you-soft);
+  color: var(--you-ink);
+  box-shadow: inset 0 0 0 1px var(--you-border);
+}
+
+.pop-status-bar--asks {
+  background: var(--asks-soft);
+  color: var(--asks-ink);
+  box-shadow: inset 0 0 0 1px var(--asks-border);
+}
+
+.pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 14px;
+  background: var(--bg-sidebar);
+  box-shadow: inset 0 1px 0 var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.pop-diag {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-sidebar);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  word-break: break-all;
+}
+
+.row-flex {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.k-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.k-badge--green {
+  background: var(--live-soft);
+  color: var(--live-ink);
+}
+
+.k-badge--fox {
+  background: var(--fox-soft);
+  color: var(--fox-ink);
+}
+
+.k-badge--blue {
+  background: var(--you-soft);
+  color: var(--you-ink);
+}
+
+.k-badge--asks {
+  background: var(--asks-soft);
+  color: var(--asks-ink);
+}
+
+.k-badge--muted {
+  background: var(--bg-sidebar);
+  color: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.k-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.k-dot--live {
+  background: var(--live);
+}
+
+.k-dot--fox {
+  background: var(--fox);
+}
+
+.k-dot--off {
+  background: var(--faint);
+}
+
+.site-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line);
+  display: grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+}
+
+.site-icon img {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.k-btn {
+  appearance: none;
+  border: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font: 500 12.5px/1 var(--font-sans);
+  transition: background 120ms ease, opacity 120ms ease;
+}
+
+.k-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.k-btn--primary {
+  background: var(--fox);
+  color: #ffffff;
+}
+
+.k-btn--primary:hover:not(:disabled) {
+  background: var(--fox-hover);
+}
+
+.k-btn--ink {
+  background: var(--btn-ink-bg);
+  color: var(--btn-ink-fg);
+}
+
+.k-btn--secondary {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--border-default);
+}
+
+.k-btn--secondary:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.k-btn--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger-border);
+}
+
+.k-btn--ghost {
+  background: transparent;
+  color: var(--muted);
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+.k-btn--ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.k-icon-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.k-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.pop-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.pop-url {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.pop-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0;
+}
+
+.profile-input {
+  width: 110px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--panel);
+  color: var(--ink);
+  font: 500 11.5px/1 var(--font-sans);
+  padding: 0 6px;
+}
+
+/* Native Kettu 3x3 TurnDots matrix (no circular spinner). */
+.turn-dots {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 3.5px);
+  gap: 2px;
+  flex: none;
+}
+
+.turn-dots i {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.25;
+  animation: kettu-dot 1.2s ease-in-out infinite;
+}
+
+.turn-dots i:nth-child(1) { animation-delay: 0ms; }
+.turn-dots i:nth-child(2) { animation-delay: 90ms; }
+.turn-dots i:nth-child(3) { animation-delay: 180ms; }
+.turn-dots i:nth-child(6) { animation-delay: 270ms; }
+.turn-dots i:nth-child(9) { animation-delay: 360ms; }
+.turn-dots i:nth-child(8) { animation-delay: 450ms; }
+.turn-dots i:nth-child(7) { animation-delay: 540ms; }
+.turn-dots i:nth-child(4) { animation-delay: 630ms; }
+.turn-dots i:nth-child(5) { animation-delay: 720ms; }
+
+@keyframes kettu-dot {
+  0%, 100% { opacity: 0.24; transform: scale(0.88); }
+  45% { opacity: 1; transform: scale(1.06); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turn-dots i {
+    animation: none;
+    opacity: 0.85;
+  }
+}

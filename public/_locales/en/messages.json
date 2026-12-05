@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Kettu Browser Connector",
+    "description": "Extension name shown in Chrome/Edge"
+  },
+  "extDescription": {
+    "message": "Connect your desktop browser to Kettu agents with strict tab isolation, orange Kettu tab groups, and instant user takeover.",
+    "description": "Extension description shown in Chrome Web Store and Edge Add-ons"
+  },
+  "actionTitle": {
+    "message": "Kettu Browser Connector",
+    "description": "Toolbar button tooltip"
+  }
+}
