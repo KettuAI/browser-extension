@@ -89,6 +89,46 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node
 }
 
+function svgIcon(paths: string[], size = 14): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.8')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  for (const d of paths) {
+    const p = document.createElementNS(ns, 'path')
+    p.setAttribute('d', d)
+    svg.appendChild(p)
+  }
+  return svg
+}
+
+const ICON_GLOBE = [
+  'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z',
+  'M2 12h20',
+  'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z',
+]
+const ICON_PENCIL = [
+  'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z',
+  'm15 5 3 3',
+]
+const ICON_LOCK = [
+  'M5 11h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Z',
+  'M7 11V7a5 5 0 0 1 10 0v4',
+]
+const ICON_SHARE = [
+  'M12 3v12',
+  'm7 8 5-5 5 5',
+  'M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2',
+]
+const ICON_CHECK = ['M5 13l4 4L19 7']
+
 function turnDots(): HTMLElement {
   const grid = el('span', { className: 'turn-dots' })
   for (let i = 0; i < 9; i++) {
@@ -150,8 +190,9 @@ function renderFoot(snap: PopupSnapshot, rightLabel: string, onRight: () => void
     queueMicrotask(() => input.focus())
   } else {
     left.append(el('span', { className: 'truncate', text: snap.profileName }))
-    const editBtn = el('button', { className: 'k-icon-btn', text: '✎', title: copy.renameTitle })
+    const editBtn = el('button', { className: 'k-icon-btn', title: copy.renameTitle })
     editBtn.type = 'button'
+    editBtn.append(svgIcon(ICON_PENCIL, 12))
     editBtn.addEventListener('click', () => {
       editingProfile = true
       render(snap)
@@ -174,7 +215,8 @@ function renderSiteRow(snap: PopupSnapshot, subtitle?: string): HTMLElement {
     img.alt = ''
     iconWrap.append(img)
   } else {
-    iconWrap.textContent = '🌐'
+    iconWrap.style.color = 'var(--muted)'
+    iconWrap.append(svgIcon(ICON_GLOBE, 14))
   }
   const textBox = el('div')
   textBox.style.flex = '1'
@@ -360,28 +402,31 @@ function render(snap: PopupSnapshot): void {
     const isOwned = tab.inKettuGroup || snap.desktop.ownedTabIds.includes(tabId)
     const shareable = isShareableUrl(tab.url)
 
-    const actionBtn = el('button', {
-      className: `k-btn ${isShared || isOwned ? 'k-btn--secondary' : 'k-btn--primary'}`,
-      text: !shareable
-        ? copy.protectedPage
-        : isOwned
-          ? copy.inKettuGroup
-          : isShared
-            ? copy.sharedTab
-            : copy.shareTab,
-    })
-    actionBtn.type = 'button'
-    actionBtn.style.width = '100%'
-    actionBtn.disabled = !shareable || isOwned
-    if (shareable && !isOwned) {
-      actionBtn.addEventListener('click', () => {
-        const req: PopupRequest = isShared
-          ? { type: 'popup:revokeTab', tabId }
-          : { type: 'popup:shareTab', tabId }
-        void send(req).then(() => setTimeout(() => void refresh(), 120))
-      })
+    if (!shareable) {
+      const note = el('div', { className: 'pop-protected-note' }, svgIcon(ICON_LOCK, 13), copy.protectedPage)
+      card.append(note)
+    } else {
+      const actionBtn = el(
+        'button',
+        {
+          className: `k-btn ${isShared || isOwned ? 'k-btn--secondary' : 'k-btn--primary'}`,
+        },
+        svgIcon(isShared || isOwned ? ICON_CHECK : ICON_SHARE, 14),
+        isOwned ? copy.inKettuGroup : isShared ? copy.sharedTab : copy.shareTab,
+      )
+      actionBtn.type = 'button'
+      actionBtn.style.width = '100%'
+      actionBtn.disabled = isOwned
+      if (!isOwned) {
+        actionBtn.addEventListener('click', () => {
+          const req: PopupRequest = isShared
+            ? { type: 'popup:revokeTab', tabId }
+            : { type: 'popup:shareTab', tabId }
+          void send(req).then(() => setTimeout(() => void refresh(), 120))
+        })
+      }
+      card.append(actionBtn)
     }
-    card.append(actionBtn)
     body.append(card)
   }
 
