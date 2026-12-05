@@ -20,12 +20,21 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build:store
+      - run: pnpm build:release
       - run: pnpm build:dev
-      - name: Verify store manifest omits dev key
+      - name: Verify store & direct-install manifests
         run: |
-          unzip -p dist-store/kettu-browser-connector-*-chrome.zip manifest.json | node -e '
+          unzip -p dist-store/kettu-browser-connector-*-store.zip manifest.json | node -e '
             const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
             if ("key" in m) throw new Error("Store manifest must not include dev key");
             if (m.host_permissions) throw new Error("Manifest must not request host_permissions");
             console.log("Store manifest verified:", m.version, m.permissions.join(","));
           '
+          for target in chrome edge; do
+            unzip -p dist-release/kettu-browser-connector-*-${target}.zip manifest.json | node -e '
+              const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              if (!m.key) throw new Error("Direct-install manifest must include public key");
+              if (m.host_permissions) throw new Error("Manifest must not request host_permissions");
+              console.log("Direct-install manifest verified:", m.version, m.permissions.join(","));
+            '
+          done
