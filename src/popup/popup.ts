@@ -32,7 +32,7 @@ const copy = isZh
       kettuGroupLabel: 'Kettu 橙色标签组',
       activeTabs: (n: number) => `${n} 个标签活跃`,
       agentOperating: (agent: string) => `${agent} 正在操作此标签`,
-      clickAutoTakeOver: '直接点击网页任意位置也会自动接管',
+      lockedHint: '操作期间页面输入已锁定，点击「接管控制」可暂停智能体并接手',
       takeOver: '接管控制',
       detach: '断开调试',
       idleHint: (sec: number) => `空闲 ${sec} 秒后自动断开调试`,
@@ -71,7 +71,7 @@ const copy = isZh
       kettuGroupLabel: 'Kettu orange tab group',
       activeTabs: (n: number) => `${n} active ${n === 1 ? 'tab' : 'tabs'}`,
       agentOperating: (agent: string) => `${agent} is using this tab`,
-      clickAutoTakeOver: 'Clicking anywhere on the page also takes over immediately',
+      lockedHint: 'Page input is locked while active. Click Take over to pause and take control.',
       takeOver: 'Take over',
       detach: 'Detach',
       idleHint: (sec: number) => `Auto-detaches after ${sec}s idle`,
@@ -369,7 +369,7 @@ function render(snap: PopupSnapshot): void {
     })
 
     actions.append(takeOverBtn, detachBtn)
-    body.append(statusBar, renderSiteRow(snap, copy.clickAutoTakeOver), actions)
+    body.append(statusBar, renderSiteRow(snap, copy.lockedHint), actions)
 
     const idleLabel =
       snap.desktop.idleDetachMs && snap.desktop.idleDetachMs > 0

@@ -16,8 +16,9 @@ import {
 } from '../shared/protocol'
 import {
   OVERLAY_ACTION_BINDING,
-  OVERLAY_INTERACT_BINDING,
+  buildOverlayHeartbeatScript,
   buildOverlayInstallScript,
+  buildOverlaySetInjectingScript,
   buildOverlayUpdateScript,
   type OverlayState,
 } from './overlay-script'
@@ -48,7 +49,14 @@ let desktopState: ExtDesktopState = { ...EMPTY_DESKTOP_STATE }
 const reassembler = new ChunkReassembler()
 const attachedTabs = new Set<number>()
 const overlayWorlds = new Map<number, number>()
+/** 缓存每个标签页最新的覆盖层状态，供页面导航重装护盾与心跳续约使用。 */
+const overlayStates = new Map<number, OverlayState>()
+/** 防止同一标签页并发重装隔离世界覆盖层导致状态乱序。 */
+const overlayInstallLocks = new Map<number, Promise<void>>()
+let overlayHeartbeatTimer: ReturnType<typeof setInterval> | null = null
 const kettuGroupByWindow = new Map<number, number>()
+
+const OVERLAY_HEARTBEAT_INTERVAL_MS = 2_000
 
 function detectBrowserInfo(): { name: string; version: string } {
   const ua = navigator.userAgent
@@ -170,53 +178,130 @@ async function sendCdpCommand<T = unknown>(
   return (await chrome.debugger.sendCommand({ tabId }, method, params)) as T
 }
 
+function syncOverlayHeartbeatTimer(): void {
+  let hasLockedTab = false
+  for (const [tabId, state] of overlayStates) {
+    if (attachedTabs.has(tabId) && state.kind === 'agent') {
+      hasLockedTab = true
+      break
+    }
+  }
+  if (!hasLockedTab) {
+    if (overlayHeartbeatTimer) {
+      clearInterval(overlayHeartbeatTimer)
+      overlayHeartbeatTimer = null
+    }
+    return
+  }
+  if (overlayHeartbeatTimer) return
+  overlayHeartbeatTimer = setInterval(() => {
+    for (const [tabId, state] of overlayStates) {
+      if (!attachedTabs.has(tabId) || state.kind !== 'agent') continue
+      const contextId = overlayWorlds.get(tabId)
+      if (contextId === undefined) continue
+      void sendCdpCommand(tabId, 'Runtime.evaluate', {
+        contextId,
+        expression: buildOverlayHeartbeatScript(),
+        silent: true,
+      }).catch(() => {
+        overlayWorlds.delete(tabId)
+      })
+    }
+  }, OVERLAY_HEARTBEAT_INTERVAL_MS)
+}
+
 async function installOverlayInTab(tabId: number): Promise<void> {
   if (!attachedTabs.has(tabId)) return
-  try {
-    const tree = await sendCdpCommand<{ frameTree?: { frame?: { id?: string } } }>(
-      tabId,
-      'Page.getFrameTree',
-    )
-    const frameId = tree.frameTree?.frame?.id
-    if (!frameId) return
-    const world = await sendCdpCommand<{ executionContextId?: number }>(
-      tabId,
-      'Page.createIsolatedWorld',
-      { frameId, worldName: 'kettu-ext-overlay', grantUniveralAccess: false },
-    )
-    const contextId = world.executionContextId
-    if (typeof contextId !== 'number') return
-    overlayWorlds.set(tabId, contextId)
-    await sendCdpCommand(tabId, 'Runtime.addBinding', {
-      name: OVERLAY_INTERACT_BINDING,
-      executionContextId: contextId,
-    })
-    await sendCdpCommand(tabId, 'Runtime.addBinding', {
-      name: OVERLAY_ACTION_BINDING,
-      executionContextId: contextId,
-    })
-    await sendCdpCommand(tabId, 'Runtime.evaluate', {
-      contextId,
-      expression: buildOverlayInstallScript(),
-      silent: true,
-    })
-  } catch {
-    // Restricted or unloaded pages (e.g. about:blank transition) silently skip overlay injection.
+  const existing = overlayInstallLocks.get(tabId)
+  if (existing) {
+    await existing
+    return
   }
+  let run!: Promise<void>
+  run = (async () => {
+    try {
+      const tree = await sendCdpCommand<{ frameTree?: { frame?: { id?: string } } }>(
+        tabId,
+        'Page.getFrameTree',
+      )
+      const frameId = tree.frameTree?.frame?.id
+      if (!frameId || !attachedTabs.has(tabId)) return
+      const world = await sendCdpCommand<{ executionContextId?: number }>(
+        tabId,
+        'Page.createIsolatedWorld',
+        { frameId, worldName: 'kettu-ext-overlay', grantUniveralAccess: false },
+      )
+      const contextId = world.executionContextId
+      if (typeof contextId !== 'number' || !attachedTabs.has(tabId)) return
+      overlayWorlds.set(tabId, contextId)
+      await sendCdpCommand(tabId, 'Runtime.addBinding', {
+        name: OVERLAY_ACTION_BINDING,
+        executionContextId: contextId,
+      })
+      await sendCdpCommand(tabId, 'Runtime.evaluate', {
+        contextId,
+        expression: buildOverlayInstallScript(),
+        silent: true,
+      })
+      // 导航重装或首次挂载后立即重放缓存状态，避免出现无护盾空窗期。
+      const cached = overlayStates.get(tabId)
+      if (cached && attachedTabs.has(tabId)) {
+        await sendCdpCommand(tabId, 'Runtime.evaluate', {
+          contextId,
+          expression: buildOverlayUpdateScript(cached),
+          silent: true,
+        })
+      }
+    } catch {
+      // 受限页面或过渡态（如 about:blank 跳转中）静默跳过注入。
+    } finally {
+      if (overlayInstallLocks.get(tabId) === run) {
+        overlayInstallLocks.delete(tabId)
+      }
+    }
+  })()
+  overlayInstallLocks.set(tabId, run)
+  await run
 }
 
 async function updateOverlayInTab(tabId: number, state: OverlayState): Promise<void> {
+  if (state.kind === 'idle') {
+    overlayStates.delete(tabId)
+  } else {
+    overlayStates.set(tabId, state)
+  }
+  syncOverlayHeartbeatTimer()
+
   if (!attachedTabs.has(tabId)) return
   let contextId = overlayWorlds.get(tabId)
   if (contextId === undefined) {
+    if (state.kind === 'idle') return
     await installOverlayInTab(tabId)
-    contextId = overlayWorlds.get(tabId)
+    return
   }
-  if (contextId === undefined) return
   try {
     await sendCdpCommand(tabId, 'Runtime.evaluate', {
       contextId,
       expression: buildOverlayUpdateScript(state),
+      silent: true,
+    })
+  } catch {
+    overlayWorlds.delete(tabId)
+    if (state.kind !== 'idle' && attachedTabs.has(tabId)) {
+      await installOverlayInTab(tabId)
+    }
+  }
+}
+
+async function setOverlayInjectingInTab(tabId: number, active: boolean): Promise<void> {
+  if (!attachedTabs.has(tabId)) return
+  if (active && overlayStates.get(tabId)?.kind !== 'agent') return
+  const contextId = overlayWorlds.get(tabId)
+  if (contextId === undefined) return
+  try {
+    await sendCdpCommand(tabId, 'Runtime.evaluate', {
+      contextId,
+      expression: buildOverlaySetInjectingScript(active),
       silent: true,
     })
   } catch {
@@ -236,8 +321,24 @@ async function attachDebugger(tabId: number): Promise<void> {
 }
 
 async function detachDebugger(tabId: number): Promise<void> {
+  if (!attachedTabs.has(tabId)) {
+    overlayWorlds.delete(tabId)
+    overlayStates.delete(tabId)
+    syncOverlayHeartbeatTimer()
+    return
+  }
+  // 断开调试前先显式移除页面护盾与胶囊，避免网页残留无法点击的遮罩层。
+  const contextId = overlayWorlds.get(tabId)
+  overlayStates.delete(tabId)
+  syncOverlayHeartbeatTimer()
+  if (contextId !== undefined) {
+    await sendCdpCommand(tabId, 'Runtime.evaluate', {
+      contextId,
+      expression: buildOverlayUpdateScript({ kind: 'idle', agentName: '' }),
+      silent: true,
+    }).catch(() => {})
+  }
   overlayWorlds.delete(tabId)
-  if (!attachedTabs.has(tabId)) return
   attachedTabs.delete(tabId)
   await chrome.debugger.detach({ tabId }).catch(() => {})
   await updateBadge()
@@ -329,7 +430,19 @@ async function handleRequest(
         if (!attachedTabs.has(tabId)) {
           await attachDebugger(tabId)
         }
-        result = await sendCdpCommand(tabId, cdpMethod, cdpParams)
+        // 智能体派发合成输入前毫秒级打开护盾通行门，结束后立即恢复锁屏，避免遮罩挡住自身点击。
+        const needPassThrough =
+          cdpMethod.startsWith('Input.') && overlayStates.get(tabId)?.kind === 'agent'
+        if (needPassThrough) {
+          await setOverlayInjectingInTab(tabId, true)
+        }
+        try {
+          result = await sendCdpCommand(tabId, cdpMethod, cdpParams)
+        } finally {
+          if (needPassThrough) {
+            await setOverlayInjectingInTab(tabId, false)
+          }
+        }
         break
       }
       case 'overlay.update': {
@@ -339,11 +452,17 @@ async function handleRequest(
             params.kind === 'agent' || params.kind === 'you' || params.kind === 'asks'
               ? params.kind
               : 'idle',
-          agentName: typeof params.agentName === 'string' ? params.agentName : 'Agent',
+          agentName: typeof params.agentName === 'string' ? params.agentName : 'Kettu Agent',
           reason: typeof params.reason === 'string' ? params.reason : null,
-          autoTakeOver: params.autoTakeOver !== false,
+          locale: typeof params.locale === 'string' ? params.locale : null,
         }
         await updateOverlayInTab(tabId, state)
+        result = { ok: true }
+        break
+      }
+      case 'overlay.setInjecting': {
+        const tabId = Number(params.tabId)
+        await setOverlayInjectingInTab(tabId, params.active === true)
         result = { ok: true }
         break
       }
@@ -483,18 +602,21 @@ async function connectNative(immediate = false): Promise<void> {
   }
 }
 
-// Debugger events: forward CDP events and intercept isolated-world user takeover bindings.
+// 调试器事件监听：转发 CDP 事件并处理隔离世界内按钮发起的显式接管/交还动作。
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId
   if (tabId === undefined) return
   if (method === 'Runtime.bindingCalled' && params && typeof params === 'object') {
     const rec = params as { name?: string; payload?: string }
-    if (rec.name === OVERLAY_INTERACT_BINDING) {
-      sendNative({ type: 'userInteract', tabId })
-      return
-    }
     if (rec.name === OVERLAY_ACTION_BINDING) {
       if (rec.payload === 'takeOver' || rec.payload === 'handBack') {
+        if (rec.payload === 'takeOver') {
+          const prev = overlayStates.get(tabId)
+          if (prev) {
+            overlayStates.set(tabId, { ...prev, kind: 'you' })
+            syncOverlayHeartbeatTimer()
+          }
+        }
         sendNative({ type: 'userAction', action: rec.payload, tabId })
       }
       return
@@ -520,6 +642,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   if (tabId === undefined) return
   attachedTabs.delete(tabId)
   overlayWorlds.delete(tabId)
+  overlayStates.delete(tabId)
+  syncOverlayHeartbeatTimer()
   sendNative({ type: 'debuggerDetached', tabId, reason })
   void updateBadge()
   notifyPopups()
@@ -536,6 +660,8 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId)
   overlayWorlds.delete(tabId)
+  overlayStates.delete(tabId)
+  syncOverlayHeartbeatTimer()
   if (connected) {
     sendNative({ type: 'tabRemoved', tabId })
   }
@@ -592,6 +718,12 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         sendResponse({ ok: true })
         return
       case 'popup:takeOver':
+        if (typeof req.tabId === 'number') {
+          const prev = overlayStates.get(req.tabId)
+          if (prev && prev.kind === 'agent') {
+            await updateOverlayInTab(req.tabId, { ...prev, kind: 'you' })
+          }
+        }
         sendNative({ type: 'userAction', action: 'takeOver', tabId: req.tabId })
         sendResponse({ ok: true })
         return
