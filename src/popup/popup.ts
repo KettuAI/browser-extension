@@ -1,7 +1,12 @@
 // 1:1 Kettu Extension Popup controller supporting all 4 live states (Ready, Agent Acting,
 // User Took Over / Asks, and Disconnected Diagnostics) in English and Simplified Chinese.
 
-import type { PopupRequest, PopupSnapshot } from '../shared/protocol'
+import type {
+  ExtActionFeedback,
+  PopupRequest,
+  PopupSnapshot,
+  ServiceWorkerPushMessage,
+} from '../shared/protocol'
 
 const isZh = (chrome.i18n?.getUILanguage?.() || navigator.language || '').toLowerCase().startsWith('zh')
 
@@ -14,8 +19,16 @@ const copy = isZh
       disconnected: '未连接',
       connecting: '连接中…',
       shareTab: '共享此标签给 Kettu',
+      sharingTab: '正在共享…',
+      revokingTab: '正在收回…',
       sharedTab: '已共享给当前会话（点击收回）',
+      pendingSharedTab: '已暂存共享 · 等待绑定会话（点击收回）',
+      pendingShareHint: '回到 Kettu 打开或新建普通会话后，将自动关联此标签。',
       inKettuGroup: '已属于 Kettu 标签组',
+      errBotIsolated: '当前为隔离的 Bot 工作会话，请切换到普通对话后再共享。',
+      errProtectedPage: '浏览器内部页面无法共享。',
+      errTabGone: '该标签页已关闭，无法共享。',
+      errShareFailed: '共享失败，请确认 Kettu 桌面端已更新并重试。',
       kettuGroupLabel: 'Kettu 橙色标签组',
       activeTabs: (n: number) => `${n} 个标签活跃`,
       agentOperating: (agent: string) => `${agent} 正在操作此标签`,
@@ -45,8 +58,16 @@ const copy = isZh
       disconnected: 'Disconnected',
       connecting: 'Connecting…',
       shareTab: 'Share this tab with Kettu',
+      sharingTab: 'Sharing…',
+      revokingTab: 'Revoking…',
       sharedTab: 'Shared with Kettu (click to revoke)',
+      pendingSharedTab: 'Staged for next chat (click to revoke)',
+      pendingShareHint: 'Open or start a regular chat in Kettu to attach this tab automatically.',
       inKettuGroup: 'In Kettu tab group',
+      errBotIsolated: 'Isolated Bot sessions cannot use desktop tabs. Switch to a regular chat first.',
+      errProtectedPage: 'Browser internal pages cannot be shared.',
+      errTabGone: 'That tab is no longer open.',
+      errShareFailed: 'Could not share this tab. Please make sure Kettu desktop is up to date.',
       kettuGroupLabel: 'Kettu orange tab group',
       activeTabs: (n: number) => `${n} active ${n === 1 ? 'tab' : 'tabs'}`,
       agentOperating: (agent: string) => `${agent} is using this tab`,
@@ -128,6 +149,11 @@ const ICON_SHARE = [
   'M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2',
 ]
 const ICON_CHECK = ['M5 13l4 4L19 7']
+const ICON_ALERT = [
+  'M12 9v4',
+  'M12 17h.01',
+  'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z',
+]
 
 function turnDots(): HTMLElement {
   const grid = el('span', { className: 'turn-dots' })
@@ -151,15 +177,36 @@ function isShareableUrl(url: string): boolean {
 }
 
 let editingProfile = false
+/** 防止快速连点共享/收回按钮，等待桌面端 stateSync 回推或兜底超时后解除。 */
+let pendingAction: 'share' | 'revoke' | null = null
+let pendingActionTimer: ReturnType<typeof setTimeout> | null = null
+/** 记录初始打开弹窗时的反馈序号，只展示用户在本次弹窗中触发后新产生的错误提示。 */
+let baselineFeedbackSeq: number | null = null
+let activeErrorNotice: string | null = null
+
+function clearPendingAction(): void {
+  pendingAction = null
+  if (pendingActionTimer !== null) {
+    clearTimeout(pendingActionTimer)
+    pendingActionTimer = null
+  }
+}
+
+function formatFeedbackError(fb: ExtActionFeedback): string {
+  if (fb.code === 'bot_isolated') return copy.errBotIsolated
+  if (fb.code === 'protected_page') return copy.errProtectedPage
+  if (fb.code === 'tab_gone') return copy.errTabGone
+  return fb.message || copy.errShareFailed
+}
 
 function renderHead(badgeText: string, badgeClass: string, dotClass?: string): HTMLElement {
   const img = document.createElement('img')
   img.src = 'icons/32.png'
   img.alt = 'Kettu'
   const brand = el('div', { className: 'pop-brand' }, img, el('span', { text: 'Kettu' }))
-  const badge = el('span', { className: `k-badge ${badgeClass}` })
+  const badge = el('span', { className: `k-badge ${badgeClass}`, title: badgeText })
   if (dotClass) badge.appendChild(el('span', { className: `k-dot ${dotClass}` }))
-  badge.append(badgeText)
+  badge.appendChild(el('span', { className: 'truncate', text: badgeText }))
   return el('div', { className: 'pop-head' }, brand, badge)
 }
 
@@ -399,6 +446,7 @@ function render(snap: PopupSnapshot): void {
   if (tab && tabId !== null) {
     const card = el('div', { className: 'pop-page-card' }, renderSiteRow(snap))
     const isShared = snap.desktop.sharedTabIds.includes(tabId)
+    const isPendingShare = isShared && snap.desktop.pendingShare === true
     const isOwned = tab.inKettuGroup || snap.desktop.ownedTabIds.includes(tabId)
     const shareable = isShareableUrl(tab.url)
 
@@ -406,26 +454,74 @@ function render(snap: PopupSnapshot): void {
       const note = el('div', { className: 'pop-protected-note' }, svgIcon(ICON_LOCK, 13), copy.protectedPage)
       card.append(note)
     } else {
+      const isBusy = pendingAction !== null
+      const btnLabel = isOwned
+        ? copy.inKettuGroup
+        : isBusy
+          ? pendingAction === 'share'
+            ? copy.sharingTab
+            : copy.revokingTab
+          : isPendingShare
+            ? copy.pendingSharedTab
+            : isShared
+              ? copy.sharedTab
+              : copy.shareTab
       const actionBtn = el(
         'button',
         {
           className: `k-btn ${isShared || isOwned ? 'k-btn--secondary' : 'k-btn--primary'}`,
         },
         svgIcon(isShared || isOwned ? ICON_CHECK : ICON_SHARE, 14),
-        isOwned ? copy.inKettuGroup : isShared ? copy.sharedTab : copy.shareTab,
+        btnLabel,
       )
       actionBtn.type = 'button'
       actionBtn.style.width = '100%'
-      actionBtn.disabled = isOwned
+      actionBtn.disabled = isOwned || isBusy
       if (!isOwned) {
         actionBtn.addEventListener('click', () => {
+          if (pendingAction !== null) return
+          activeErrorNotice = null
+          baselineFeedbackSeq = snap.desktop.actionFeedback?.seq ?? 0
+          pendingAction = isShared ? 'revoke' : 'share'
+          render(snap)
           const req: PopupRequest = isShared
             ? { type: 'popup:revokeTab', tabId }
             : { type: 'popup:shareTab', tabId }
-          void send(req).then(() => setTimeout(() => void refresh(), 120))
+          // 兜底刷新计时器：兼容旧版桌面端不主动推 stateSync 的情况。
+          pendingActionTimer = setTimeout(() => {
+            clearPendingAction()
+            void refresh()
+          }, 1500)
+          void send(req)
+            .then((res) => {
+              const reply = res as { ok?: boolean } | undefined
+              if (reply && reply.ok === false) {
+                clearPendingAction()
+                activeErrorNotice = copy.errShareFailed
+                void refresh()
+              }
+            })
+            .catch(() => {
+              clearPendingAction()
+              activeErrorNotice = copy.errShareFailed
+              void refresh()
+            })
         })
       }
       card.append(actionBtn)
+      if (isPendingShare) {
+        card.append(el('p', { className: 'pop-share-hint', text: copy.pendingShareHint }))
+      }
+      if (activeErrorNotice) {
+        card.append(
+          el(
+            'div',
+            { className: 'pop-error-note' },
+            svgIcon(ICON_ALERT, 13),
+            el('span', { text: activeErrorNotice }),
+          ),
+        )
+      }
     }
     body.append(card)
   }
@@ -450,18 +546,46 @@ function render(snap: PopupSnapshot): void {
   root.append(body, renderFoot(snap, copy.openKettu, () => void send({ type: 'popup:focusKettu' })))
 }
 
+function applySnapshot(snap: PopupSnapshot): void {
+  const fb = snap.desktop.actionFeedback ?? null
+  if (baselineFeedbackSeq === null) {
+    baselineFeedbackSeq = fb?.seq ?? 0
+  } else if (fb && fb.seq > baselineFeedbackSeq) {
+    baselineFeedbackSeq = fb.seq
+    clearPendingAction()
+    activeErrorNotice = fb.kind === 'error' ? formatFeedbackError(fb) : null
+  } else if (pendingAction !== null && snap.currentTab) {
+    const isNowShared = snap.desktop.sharedTabIds.includes(snap.currentTab.tabId)
+    if (
+      (pendingAction === 'share' && isNowShared) ||
+      (pendingAction === 'revoke' && !isNowShared)
+    ) {
+      clearPendingAction()
+      activeErrorNotice = null
+    }
+  }
+  render(snap)
+}
+
 async function refresh(): Promise<void> {
   try {
     const snap = (await send({ type: 'popup:getSnapshot' })) as PopupSnapshot
-    render(snap)
+    applySnapshot(snap)
   } catch {
     // Service worker starting up; retry once shortly.
     setTimeout(() => {
       void send({ type: 'popup:getSnapshot' })
-        .then((snap) => render(snap as PopupSnapshot))
+        .then((snap) => applySnapshot(snap as PopupSnapshot))
         .catch(() => {})
     }, 250)
   }
 }
+
+// 监听 Service Worker 的实时状态推送，确保桌面端完成共享或接管后弹窗立即同步。
+chrome.runtime.onMessage.addListener((msg: ServiceWorkerPushMessage) => {
+  if (msg && msg.type === 'sw:stateChanged') {
+    void refresh()
+  }
+})
 
 void refresh()

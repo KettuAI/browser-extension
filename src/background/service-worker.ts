@@ -12,6 +12,7 @@ import {
   type HostToExtensionMessage,
   type PopupRequest,
   type PopupSnapshot,
+  type ServiceWorkerPushMessage,
 } from '../shared/protocol'
 import {
   OVERLAY_ACTION_BINDING,
@@ -86,6 +87,12 @@ function sendNative(msg: ExtensionToHostMessage): void {
     lastError = err instanceof Error ? err.message : String(err)
     handleDisconnect()
   }
+}
+
+/** 通知当前已打开的 Popup 立即刷新视图（无 Popup 打开时静默忽略）。 */
+function notifyPopups(): void {
+  const push: ServiceWorkerPushMessage = { type: 'sw:stateChanged' }
+  void chrome.runtime.sendMessage(push).catch(() => {})
 }
 
 async function isTabInKettuGroup(tab: chrome.tabs.Tab): Promise<boolean> {
@@ -225,6 +232,7 @@ async function attachDebugger(tabId: number): Promise<void> {
   await sendCdpCommand(tabId, 'Runtime.enable').catch(() => {})
   await installOverlayInTab(tabId)
   await updateBadge()
+  notifyPopups()
 }
 
 async function detachDebugger(tabId: number): Promise<void> {
@@ -233,6 +241,7 @@ async function detachDebugger(tabId: number): Promise<void> {
   attachedTabs.delete(tabId)
   await chrome.debugger.detach({ tabId }).catch(() => {})
   await updateBadge()
+  notifyPopups()
 }
 
 async function detachAllDebuggers(): Promise<void> {
@@ -395,6 +404,7 @@ function handleDisconnect(): void {
   reassembler.clear()
   void detachAllDebuggers()
   void updateBadge()
+  notifyPopups()
   scheduleReconnect()
 }
 
@@ -422,6 +432,7 @@ async function connectNative(immediate = false): Promise<void> {
           connected = false
           connecting = false
           void updateBadge()
+          notifyPopups()
           break
         case 'welcome':
           connected = true
@@ -431,10 +442,12 @@ async function connectNative(immediate = false): Promise<void> {
           if (msg.ipcPath) ipcPath = msg.ipcPath
           desktopState = { ...msg.state, connected: true, appVersion: msg.appVersion }
           void updateBadge()
+          notifyPopups()
           break
         case 'stateSync':
           desktopState = { ...msg.state, connected: true }
           void updateBadge()
+          notifyPopups()
           break
         case 'req':
           void handleRequest(msg.id, msg.method, msg.params)
@@ -509,6 +522,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   overlayWorlds.delete(tabId)
   sendNative({ type: 'debuggerDetached', tabId, reason })
   void updateBadge()
+  notifyPopups()
 })
 
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
@@ -562,10 +576,18 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         sendResponse(await buildPopupSnapshot())
         return
       case 'popup:shareTab':
+        if (!connected || !port) {
+          sendResponse({ ok: false, error: 'offline' })
+          return
+        }
         sendNative({ type: 'userAction', action: 'shareTab', tabId: req.tabId })
         sendResponse({ ok: true })
         return
       case 'popup:revokeTab':
+        if (!connected || !port) {
+          sendResponse({ ok: false, error: 'offline' })
+          return
+        }
         sendNative({ type: 'userAction', action: 'revokeTab', tabId: req.tabId })
         sendResponse({ ok: true })
         return

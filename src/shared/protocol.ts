@@ -19,6 +19,13 @@ export interface ExtTabInfo {
   inKettuGroup: boolean
 }
 
+export interface ExtActionFeedback {
+  seq: number
+  kind: 'ok' | 'error'
+  code: string
+  message: string
+}
+
 export interface ExtDesktopState {
   connected: boolean
   appVersion: string | null
@@ -33,6 +40,10 @@ export interface ExtDesktopState {
   isolateTabs: boolean
   autoTakeOverOnInteract: boolean
   idleDetachMs: number | null
+  /** 桌面端暂无聚焦普通会话、共享标签已暂存待绑定下一个会话时为 true。 */
+  pendingShare?: boolean
+  /** 桌面端回传的最近一次扩展操作反馈（用于向弹窗提示失败原因）。 */
+  actionFeedback?: ExtActionFeedback | null
 }
 
 export const EMPTY_DESKTOP_STATE: ExtDesktopState = {
@@ -49,6 +60,8 @@ export const EMPTY_DESKTOP_STATE: ExtDesktopState = {
   isolateTabs: true,
   autoTakeOverOnInteract: true,
   idleDetachMs: 60_000,
+  pendingShare: false,
+  actionFeedback: null,
 }
 
 export interface ChunkEnvelope {
@@ -171,3 +184,6 @@ export type PopupRequest =
   | { type: 'popup:reconnect' }
   | { type: 'popup:renameProfile'; profileName: string }
   | { type: 'popup:focusKettu' }
+
+/** Service Worker 推送给已打开 Popup 的状态更新通知。 */
+export type ServiceWorkerPushMessage = { type: 'sw:stateChanged' }
