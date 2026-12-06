@@ -203,6 +203,8 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  max-width: 224px;
   padding: 3px 8px;
   border-radius: 999px;
   font-size: 11.5px;
@@ -309,11 +311,32 @@ body {
 }
 
 .pop-protected-note svg,
+.pop-error-note svg,
 .site-icon svg,
 .k-icon-btn svg,
 .k-btn svg {
   flex: none;
   display: block;
+}
+
+.pop-share-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.pop-error-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  box-shadow: inset 0 0 0 1px var(--danger-border);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .k-btn--primary {
