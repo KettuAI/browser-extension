@@ -2,6 +2,11 @@
 // Bridges chrome.debugger + chrome.tabs + chrome.tabGroups to Kettu desktop over Native Messaging
 // (sh.kettu.browser), with 768 KiB chunking, orange "Kettu" tab group management, and live popup state.
 
+import {
+  detectBrowserInfoFromNavigator,
+  type BrowserNavigatorHints,
+  type DetectedBrowserInfo,
+} from '../shared/browser-info'
 import { ChunkReassembler, encodeFrames } from '../shared/framing'
 import {
   EMPTY_DESKTOP_STATE,
@@ -58,17 +63,13 @@ const kettuGroupByWindow = new Map<number, number>()
 
 const OVERLAY_HEARTBEAT_INTERVAL_MS = 2_000
 
-function detectBrowserInfo(): { name: string; version: string } {
-  const ua = navigator.userAgent
-  const edge = ua.match(/Edg\/([\d.]+)/)
-  if (edge) return { name: 'Microsoft Edge', version: edge[1] }
-  const brave = (navigator as unknown as { brave?: unknown }).brave
-  const chromeMatch = ua.match(/Chrome\/([\d.]+)/)
-  if (brave && chromeMatch) return { name: 'Brave', version: chromeMatch[1] }
-  const vivaldi = ua.match(/Vivaldi\/([\d.]+)/)
-  if (vivaldi) return { name: 'Vivaldi', version: vivaldi[1] }
-  if (chromeMatch) return { name: 'Google Chrome', version: chromeMatch[1] }
-  return { name: 'Chromium', version: '0' }
+function detectBrowserInfo(): DetectedBrowserInfo {
+  const nav = navigator as unknown as BrowserNavigatorHints
+  return detectBrowserInfoFromNavigator({
+    userAgent: navigator.userAgent,
+    userAgentData: nav.userAgentData,
+    brave: nav.brave,
+  })
 }
 
 async function ensureIdentity(): Promise<void> {
@@ -587,6 +588,7 @@ async function connectNative(immediate = false): Promise<void> {
       type: 'hello',
       instanceId,
       profileName,
+      ...(browser.browserId ? { browserId: browser.browserId } : {}),
       browserName: browser.name,
       browserVersion: browser.version,
       extensionVersion: __KETTU_EXT_VERSION__,

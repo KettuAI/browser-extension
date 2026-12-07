@@ -107,6 +107,8 @@ export type ExtensionToHostMessage =
       type: 'hello'
       instanceId: string
       profileName: string
+      /** 扩展侧通过正向信号识别到的可选规范浏览器标识（旧版桌面端会忽略）。 */
+      browserId?: string
       browserName: string
       browserVersion: string
       extensionVersion: string
