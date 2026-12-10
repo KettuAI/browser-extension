@@ -31,6 +31,11 @@ pnpm build:store
 
 Outputs `dist-store/kettu-browser-connector-<version>-chrome.zip` and `dist-store/kettu-browser-connector-<version>-edge.zip` without the development `"key"` field.
 
+## Community & Support
+
+- **Issues & feedback**: Open an [issue](https://github.com/KettuAI/browser-extension/issues/new).
+- **Community**: Join [Discord (`kettu.sh/discord`)](https://kettu.sh/discord), the [Telegram group (`@KettuAI`)](https://t.me/KettuAI), or get the latest WeChat group QR code at [kettu.sh/community](https://www.kettu.sh/community/).
+
 ## License
 
 AGPL-3.0-only
