@@ -33,6 +33,11 @@ pnpm build:store
 - `dist-store/kettu-browser-connector-<version>-chrome.zip`（Chrome Web Store）
 - `dist-store/kettu-browser-connector-<version>-edge.zip`（Microsoft Edge Add-ons）
 
+## 社区与反馈
+
+- **问题与建议**：欢迎用任意语言提交 [Issue](https://github.com/KettuAI/browser-extension/issues/new)。
+- **用户交流群**：加入 [Discord（`kettu.sh/discord`）](https://kettu.sh/discord)、[Telegram 群（`@KettuAI`）](https://t.me/KettuAI)，或访问 [kettu.sh/zh-CN/community](https://www.kettu.sh/zh-CN/community/) 获取最新微信交流群二维码。
+
 ## 隐私与协议
 
 所有通信仅限本机 Native Messaging 与用户独享本地 IPC（`0600`），不经过云端中转、不收集任何浏览遥测数据。详见 [PRIVACY.md](./PRIVACY.md)。
