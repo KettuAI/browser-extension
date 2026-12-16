@@ -25,8 +25,10 @@ import {
   buildOverlayInstallScript,
   buildOverlaySetInjectingScript,
   buildOverlayUpdateScript,
+  parseOverlayBindingPayload,
   type OverlayState,
 } from './overlay-script'
+import { TabTargetTracker, buildOverlayConflictMessage } from './target-mapping'
 
 declare const __KETTU_EXT_VERSION__: string
 
@@ -52,6 +54,7 @@ let profileName = 'Default'
 let desktopState: ExtDesktopState = { ...EMPTY_DESKTOP_STATE }
 
 const reassembler = new ChunkReassembler()
+const targetTracker = new TabTargetTracker()
 const attachedTabs = new Set<number>()
 const overlayWorlds = new Map<number, number>()
 /** 缓存每个标签页最新的覆盖层状态，供页面导航重装护盾与心跳续约使用。 */
@@ -120,7 +123,10 @@ async function isTabInKettuGroup(tab: chrome.tabs.Tab): Promise<boolean> {
   }
 }
 
-async function toExtTabInfo(tab: chrome.tabs.Tab): Promise<ExtTabInfo | null> {
+async function toExtTabInfo(
+  tab: chrome.tabs.Tab,
+  targetId?: string,
+): Promise<ExtTabInfo | null> {
   if (tab.id === undefined || tab.windowId === undefined) return null
   const inKettuGroup = await isTabInKettuGroup(tab)
   return {
@@ -132,6 +138,7 @@ async function toExtTabInfo(tab: chrome.tabs.Tab): Promise<ExtTabInfo | null> {
     favIconUrl: tab.favIconUrl,
     groupId: tab.groupId ?? chrome.tabGroups.TAB_GROUP_ID_NONE,
     inKettuGroup,
+    ...(targetId ? { targetId } : {}),
   }
 }
 
@@ -360,10 +367,17 @@ async function handleRequest(
     let result: unknown
     switch (method) {
       case 'tabs.list': {
-        const tabs = await chrome.tabs.query({})
-        const mapped = (await Promise.all(tabs.map((t) => toExtTabInfo(t)))).filter(
-          (t): t is ExtTabInfo => t !== null,
-        )
+        const [tabs, targetMap] = await Promise.all([
+          chrome.tabs.query({}),
+          targetTracker.refreshAll(),
+        ])
+        const mapped = (
+          await Promise.all(
+            tabs.map((t) =>
+              toExtTabInfo(t, t.id !== undefined ? targetMap.get(t.id) : undefined),
+            ),
+          )
+        ).filter((t): t is ExtTabInfo => t !== null)
         result = { tabs: mapped }
         break
       }
@@ -375,7 +389,9 @@ async function handleRequest(
           await ensureKettuTabGroup(created.windowId, created.id).catch(() => {})
         }
         const refreshed = created.id !== undefined ? await chrome.tabs.get(created.id) : created
-        result = { tab: await toExtTabInfo(refreshed) }
+        const targetId =
+          refreshed.id !== undefined ? await targetTracker.resolve(refreshed.id) : undefined
+        result = { tab: await toExtTabInfo(refreshed, targetId) }
         break
       }
       case 'tabs.focus': {
@@ -389,6 +405,7 @@ async function handleRequest(
       }
       case 'tabs.close': {
         const tabId = Number(params.tabId)
+        targetTracker.remove(tabId)
         await detachDebugger(tabId)
         await chrome.tabs.remove(tabId)
         result = { ok: true }
@@ -412,7 +429,8 @@ async function handleRequest(
       case 'cdp.attach': {
         const tabId = Number(params.tabId)
         await attachDebugger(tabId)
-        result = { attached: true }
+        const targetId = await targetTracker.resolve(tabId)
+        result = { attached: true, ...(targetId ? { targetId } : {}) }
         break
       }
       case 'cdp.detach': {
@@ -522,6 +540,7 @@ function handleDisconnect(): void {
   connecting = false
   desktopState = { ...EMPTY_DESKTOP_STATE }
   reassembler.clear()
+  targetTracker.clear()
   void detachAllDebuggers()
   void updateBadge()
   notifyPopups()
@@ -611,15 +630,27 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === 'Runtime.bindingCalled' && params && typeof params === 'object') {
     const rec = params as { name?: string; payload?: string }
     if (rec.name === OVERLAY_ACTION_BINDING) {
-      if (rec.payload === 'takeOver' || rec.payload === 'handBack') {
-        if (rec.payload === 'takeOver') {
+      const parsedAction = parseOverlayBindingPayload(rec.payload)
+      if (parsedAction?.type === 'takeOver' || parsedAction?.type === 'handBack') {
+        if (parsedAction.type === 'takeOver') {
           const prev = overlayStates.get(tabId)
           if (prev) {
             overlayStates.set(tabId, { ...prev, kind: 'you' })
             syncOverlayHeartbeatTimer()
           }
         }
-        sendNative({ type: 'userAction', action: rec.payload, tabId })
+        const targetId = targetTracker.getCached(tabId)
+        sendNative({
+          type: 'userAction',
+          action: parsedAction.type,
+          tabId,
+          ...(targetId ? { targetId } : {}),
+        })
+      } else if (parsedAction?.type === 'overlayConflict') {
+        void targetTracker.resolve(tabId).then((targetId) => {
+          if (!attachedTabs.has(tabId)) return
+          sendNative(buildOverlayConflictMessage(tabId, parsedAction.conflictingHostId, targetId))
+        })
       }
       return
     }
@@ -651,15 +682,18 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   notifyPopups()
 })
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!connected) return
   if (!changeInfo.url && !changeInfo.title && changeInfo.status !== 'complete') return
-  void toExtTabInfo(tab).then((info) => {
-    if (info) sendNative({ type: 'tabUpdated', tab: info })
-  })
+  void (async () => {
+    const targetId = await targetTracker.resolve(tabId)
+    const info = await toExtTabInfo(tab, targetId)
+    if (info && connected) sendNative({ type: 'tabUpdated', tab: info })
+  })()
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  targetTracker.remove(tabId)
   attachedTabs.delete(tabId)
   overlayWorlds.delete(tabId)
   overlayStates.delete(tabId)
@@ -670,10 +704,39 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void updateBadge()
 })
 
+chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  attachedTabs.delete(removedTabId)
+  overlayWorlds.delete(removedTabId)
+  overlayStates.delete(removedTabId)
+  syncOverlayHeartbeatTimer()
+  if (connected) {
+    sendNative({ type: 'tabRemoved', tabId: removedTabId })
+  }
+  void (async () => {
+    const targetId = await targetTracker.replace(removedTabId, addedTabId)
+    if (!connected) return
+    try {
+      const tab = await chrome.tabs.get(addedTabId)
+      const info = await toExtTabInfo(tab, targetId)
+      if (info && connected) {
+        sendNative({ type: 'tabUpdated', tab: info })
+      }
+    } catch {
+      // Ignore if the replacement tab closed concurrently.
+    }
+  })()
+  void updateBadge()
+})
+
 async function buildPopupSnapshot(): Promise<PopupSnapshot> {
   await ensureIdentity()
   const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
-  const currentTab = activeTab ? await toExtTabInfo(activeTab) : null
+  const currentTab = activeTab
+    ? await toExtTabInfo(
+        activeTab,
+        activeTab.id !== undefined ? targetTracker.getCached(activeTab.id) : undefined,
+      )
+    : null
   const allTabs = await chrome.tabs.query({})
   let kettuGroupTabCount = 0
   for (const t of allTabs) {
@@ -703,41 +766,78 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         if (!port && !connecting) void connectNative(true)
         sendResponse(await buildPopupSnapshot())
         return
-      case 'popup:shareTab':
+      case 'popup:shareTab': {
         if (!connected || !port) {
           sendResponse({ ok: false, error: 'offline' })
           return
         }
-        sendNative({ type: 'userAction', action: 'shareTab', tabId: req.tabId })
+        const targetId = await targetTracker.resolve(req.tabId)
+        sendNative({
+          type: 'userAction',
+          action: 'shareTab',
+          tabId: req.tabId,
+          ...(targetId ? { targetId } : {}),
+        })
         sendResponse({ ok: true })
         return
-      case 'popup:revokeTab':
+      }
+      case 'popup:revokeTab': {
         if (!connected || !port) {
           sendResponse({ ok: false, error: 'offline' })
           return
         }
-        sendNative({ type: 'userAction', action: 'revokeTab', tabId: req.tabId })
+        const targetId = targetTracker.getCached(req.tabId)
+        sendNative({
+          type: 'userAction',
+          action: 'revokeTab',
+          tabId: req.tabId,
+          ...(targetId ? { targetId } : {}),
+        })
         sendResponse({ ok: true })
         return
-      case 'popup:takeOver':
+      }
+      case 'popup:takeOver': {
         if (typeof req.tabId === 'number') {
           const prev = overlayStates.get(req.tabId)
           if (prev && prev.kind === 'agent') {
             await updateOverlayInTab(req.tabId, { ...prev, kind: 'you' })
           }
         }
-        sendNative({ type: 'userAction', action: 'takeOver', tabId: req.tabId })
+        const targetId =
+          typeof req.tabId === 'number' ? targetTracker.getCached(req.tabId) : undefined
+        sendNative({
+          type: 'userAction',
+          action: 'takeOver',
+          tabId: req.tabId,
+          ...(targetId ? { targetId } : {}),
+        })
         sendResponse({ ok: true })
         return
-      case 'popup:handBack':
-        sendNative({ type: 'userAction', action: 'handBack', tabId: req.tabId })
+      }
+      case 'popup:handBack': {
+        const targetId =
+          typeof req.tabId === 'number' ? targetTracker.getCached(req.tabId) : undefined
+        sendNative({
+          type: 'userAction',
+          action: 'handBack',
+          tabId: req.tabId,
+          ...(targetId ? { targetId } : {}),
+        })
         sendResponse({ ok: true })
         return
-      case 'popup:detachTab':
+      }
+      case 'popup:detachTab': {
+        const targetId = targetTracker.getCached(req.tabId)
         await detachDebugger(req.tabId)
-        sendNative({ type: 'userAction', action: 'detachTab', tabId: req.tabId })
+        sendNative({
+          type: 'userAction',
+          action: 'detachTab',
+          tabId: req.tabId,
+          ...(targetId ? { targetId } : {}),
+        })
         sendResponse({ ok: true })
         return
+      }
       case 'popup:reconnect':
         reconnectDelayMs = 1000
         await connectNative(true)
