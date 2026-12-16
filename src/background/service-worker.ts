@@ -853,6 +853,14 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         sendNative({ type: 'userAction', action: 'focusKettu' })
         sendResponse({ ok: true })
         return
+      case 'popup:openExtensionUpdate':
+        if (!connected || !port) {
+          sendResponse({ ok: false, error: 'offline' })
+          return
+        }
+        sendNative({ type: 'userAction', action: 'openExtensionUpdate' })
+        sendResponse({ ok: true })
+        return
     }
   })()
   return true
