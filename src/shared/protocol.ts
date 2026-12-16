@@ -17,6 +17,8 @@ export interface ExtTabInfo {
   favIconUrl?: string
   groupId: number
   inKettuGroup: boolean
+  /** Optional CDP targetId resolved from chrome.debugger.getTargets() when available. */
+  targetId?: string
 }
 
 export interface ExtActionFeedback {
@@ -153,7 +155,14 @@ export type ExtensionToHostMessage =
       type: 'userAction'
       action: 'shareTab' | 'revokeTab' | 'takeOver' | 'handBack' | 'detachTab' | 'focusKettu' | 'renameProfile'
       tabId?: number
+      targetId?: string
       profileName?: string
+    }
+  | {
+      type: 'overlayConflict'
+      tabId: number
+      targetId?: string
+      conflictingHostId: string
     }
   | {
       type: 'pong'
