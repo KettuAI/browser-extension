@@ -28,6 +28,11 @@ export interface ExtActionFeedback {
   message: string
 }
 
+export interface ExtExtensionUpdateInfo {
+  latestVersion: string
+  releaseUrl: string
+}
+
 export interface ExtDesktopState {
   connected: boolean
   appVersion: string | null
@@ -46,6 +51,8 @@ export interface ExtDesktopState {
   pendingShare?: boolean
   /** 桌面端回传的最近一次扩展操作反馈（用于向弹窗提示失败原因）。 */
   actionFeedback?: ExtActionFeedback | null
+  /** Optional newer extension release reported by Kettu desktop for unpacked installs. */
+  extensionUpdate?: ExtExtensionUpdateInfo | null
 }
 
 export const EMPTY_DESKTOP_STATE: ExtDesktopState = {
@@ -64,6 +71,7 @@ export const EMPTY_DESKTOP_STATE: ExtDesktopState = {
   idleDetachMs: 60_000,
   pendingShare: false,
   actionFeedback: null,
+  extensionUpdate: null,
 }
 
 export interface ChunkEnvelope {
@@ -153,7 +161,15 @@ export type ExtensionToHostMessage =
     }
   | {
       type: 'userAction'
-      action: 'shareTab' | 'revokeTab' | 'takeOver' | 'handBack' | 'detachTab' | 'focusKettu' | 'renameProfile'
+      action:
+        | 'shareTab'
+        | 'revokeTab'
+        | 'takeOver'
+        | 'handBack'
+        | 'detachTab'
+        | 'focusKettu'
+        | 'renameProfile'
+        | 'openExtensionUpdate'
       tabId?: number
       targetId?: string
       profileName?: string
@@ -195,6 +211,7 @@ export type PopupRequest =
   | { type: 'popup:reconnect' }
   | { type: 'popup:renameProfile'; profileName: string }
   | { type: 'popup:focusKettu' }
+  | { type: 'popup:openExtensionUpdate' }
 
 /** Service Worker 推送给已打开 Popup 的状态更新通知。 */
 export type ServiceWorkerPushMessage = { type: 'sw:stateChanged' }
