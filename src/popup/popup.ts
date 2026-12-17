@@ -7,6 +7,7 @@ import type {
   PopupSnapshot,
   ServiceWorkerPushMessage,
 } from '../shared/protocol'
+import { normalizeVersionLabel, shouldShowExtensionUpdate } from '../shared/update-notice'
 
 const isZh = (chrome.i18n?.getUILanguage?.() || navigator.language || '').toLowerCase().startsWith('zh')
 
@@ -49,6 +50,9 @@ const copy = isZh
       retry: '重试连接',
       renameTitle: '重命名 Profile',
       protectedPage: '浏览器内部页面无法共享',
+      updateTitleParts: (ver: string) => ['扩展有新版本 ', ver, ''] as const,
+      updateSubParts: (ver: string) => ['当前 ', ver, ' · 离线加载版'] as const,
+      updateAction: '在 Kettu 中更新',
     }
   : {
       connected: 'Connected',
@@ -88,6 +92,9 @@ const copy = isZh
       retry: 'Retry',
       renameTitle: 'Rename profile',
       protectedPage: 'Browser internal pages cannot be shared',
+      updateTitleParts: (ver: string) => ['Extension ', ver, ' available'] as const,
+      updateSubParts: (ver: string) => ['Current ', ver, ' · Unpacked'] as const,
+      updateAction: 'Update in Kettu',
     }
 
 function send(req: PopupRequest): Promise<unknown> {
@@ -278,6 +285,66 @@ function renderSiteRow(snap: PopupSnapshot, subtitle?: string): HTMLElement {
   const row = el('div', { className: 'row-flex' }, iconWrap, textBox)
   row.style.gap = '9px'
   return row
+}
+
+function renderUpdateBar(currentVersion: string, latestVersion: string): HTMLElement {
+  const latestLabel = `v${normalizeVersionLabel(latestVersion)}`
+  const currentLabel = `v${normalizeVersionLabel(currentVersion)}`
+  const [titlePrefix, titleVer, titleSuffix] = copy.updateTitleParts(latestLabel)
+  const [subPrefix, subVer, subSuffix] = copy.updateSubParts(currentLabel)
+
+  const titleEl = el(
+    'span',
+    {
+      className: 'pop-update-bar__title truncate',
+      title: `${titlePrefix}${titleVer}${titleSuffix}`,
+    },
+    titlePrefix,
+    el('span', { className: 'mono', text: titleVer }),
+    titleSuffix,
+  )
+  const subEl = el(
+    'span',
+    {
+      className: 'pop-update-bar__sub truncate',
+      title: `${subPrefix}${subVer}${subSuffix}`,
+    },
+    subPrefix,
+    el('span', { className: 'mono', text: subVer }),
+    subSuffix,
+  )
+
+  const left = el(
+    'div',
+    { className: 'pop-update-bar__left' },
+    el('span', { className: 'k-dot k-dot--update' }),
+    el('div', { className: 'pop-update-bar__text' }, titleEl, subEl),
+  )
+
+  const updateBtn = el('button', {
+    className: 'k-btn k-btn--update',
+    text: copy.updateAction,
+  })
+  updateBtn.type = 'button'
+  updateBtn.addEventListener('click', () => {
+    updateBtn.disabled = true
+    void send({ type: 'popup:openExtensionUpdate' })
+      .then((res) => {
+        const reply = res as { ok?: boolean } | undefined
+        if (reply?.ok) {
+          window.close()
+          return
+        }
+        updateBtn.disabled = false
+        void refresh()
+      })
+      .catch(() => {
+        updateBtn.disabled = false
+        void refresh()
+      })
+  })
+
+  return el('div', { className: 'pop-update-bar' }, left, updateBtn)
 }
 
 function render(snap: PopupSnapshot): void {
@@ -543,6 +610,16 @@ function render(snap: PopupSnapshot): void {
   groupRow.append(groupLeft, groupRight)
 
   body.append(groupRow)
+
+  const extensionUpdate = snap.desktop.extensionUpdate
+  const hasStoreUpdateUrl = Boolean(chrome.runtime?.getManifest?.().update_url)
+  if (
+    extensionUpdate &&
+    shouldShowExtensionUpdate(snap.extensionVersion, extensionUpdate, hasStoreUpdateUrl)
+  ) {
+    body.append(renderUpdateBar(snap.extensionVersion, extensionUpdate.latestVersion))
+  }
+
   root.append(body, renderFoot(snap, copy.openKettu, () => void send({ type: 'popup:focusKettu' })))
 }
 

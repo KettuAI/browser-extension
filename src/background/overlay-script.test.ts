@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  DIRECT_OVERLAY_HOST_ID,
   OVERLAY_ACTION_BINDING,
   OVERLAY_HEARTBEAT_TTL_MS,
   OVERLAY_HOST_ID,
@@ -9,6 +10,7 @@ import {
   buildOverlayInstallScript,
   buildOverlaySetInjectingScript,
   buildOverlayUpdateScript,
+  parseOverlayBindingPayload,
 } from './overlay-script'
 
 interface FakeEvent {
@@ -332,5 +334,82 @@ describe('browser-extension overlay-script 严格锁屏互斥', () => {
     const keyEv = makeEvent('keydown', env.pageInput, { key: 'z' })
     ;(env.win.dispatch as (ev: FakeEvent) => void)(keyEv)
     expect(keyEv.defaultPrevented).toBe(false)
+  })
+
+  it('reports direct overlay host conflicts over the trusted binding without removing page DOM nodes', () => {
+    vi.useFakeTimers()
+    const env = createFakeEnv()
+
+    // Inject an existing direct CDP overlay host node before mounting the extension overlay.
+    const directHost = new FakeElement('div')
+    directHost.id = DIRECT_OVERLAY_HOST_ID
+    env.html.append(directHost)
+
+    env.evalScript(buildOverlayInstallScript())
+    env.evalScript(
+      buildOverlayUpdateScript({
+        kind: 'agent',
+        agentName: 'Claude Code',
+        locale: 'en',
+      }),
+    )
+
+    // The peer DOM node MUST NOT be removed directly by the extension overlay script.
+    expect(env.doc.getElementById(DIRECT_OVERLAY_HOST_ID)).toBe(directHost)
+    expect(directHost.isConnected).toBe(true)
+
+    // Exactly one deduplicated conflict notification is sent over the isolated-world binding.
+    expect(env.actions).toHaveLength(1)
+    expect(parseOverlayBindingPayload(env.actions[0])).toEqual({
+      type: 'overlayConflict',
+      conflictingHostId: DIRECT_OVERLAY_HOST_ID,
+    })
+
+    // Immediate repeated updates for the same node are throttled.
+    env.evalScript(
+      buildOverlayUpdateScript({
+        kind: 'you',
+        agentName: 'Claude Code',
+        locale: 'en',
+      }),
+    )
+    expect(env.actions).toHaveLength(1)
+
+    // Transitioning to idle must not emit a conflict report and resets dedupe state.
+    env.evalScript(buildOverlayUpdateScript({ kind: 'idle', agentName: '' }))
+    expect(env.actions).toHaveLength(1)
+    expect(directHost.isConnected).toBe(true)
+
+    // Re-mounting into agent state while the peer host is still present reports again.
+    env.evalScript(
+      buildOverlayUpdateScript({
+        kind: 'agent',
+        agentName: 'Claude Code',
+        locale: 'en',
+      }),
+    )
+    expect(env.actions).toHaveLength(2)
+    expect(parseOverlayBindingPayload(env.actions[1])).toEqual({
+      type: 'overlayConflict',
+      conflictingHostId: DIRECT_OVERLAY_HOST_ID,
+    })
+  })
+
+  it('parses takeOver, handBack, and overlayConflict binding payloads safely', () => {
+    expect(parseOverlayBindingPayload('takeOver')).toEqual({ type: 'takeOver' })
+    expect(parseOverlayBindingPayload('handBack')).toEqual({ type: 'handBack' })
+    expect(
+      parseOverlayBindingPayload(
+        JSON.stringify({ type: 'overlayConflict', conflictingHostId: DIRECT_OVERLAY_HOST_ID }),
+      ),
+    ).toEqual({
+      type: 'overlayConflict',
+      conflictingHostId: DIRECT_OVERLAY_HOST_ID,
+    })
+    expect(parseOverlayBindingPayload('unknown')).toBeNull()
+    expect(parseOverlayBindingPayload('{bad-json')).toBeNull()
+    expect(
+      parseOverlayBindingPayload(JSON.stringify({ type: 'overlayConflict', conflictingHostId: '' })),
+    ).toBeNull()
   })
 })
