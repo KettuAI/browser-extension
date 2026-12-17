@@ -11,8 +11,40 @@ export interface OverlayState {
 /** 外部浏览器覆盖层宿主元素固定 ID，供桌面端点击遮挡检测识别并跳过。 */
 export const OVERLAY_HOST_ID = '__kettu-ext-overlay-root'
 
+/** Fixed DOM host ID used by the direct CDP overlay; detected for main-process arbitration. */
+export const DIRECT_OVERLAY_HOST_ID = '__kettu_ext_overlay_host__'
+
 /** 覆盖层按钮动作回调绑定名（接管 / 交还）。 */
 export const OVERLAY_ACTION_BINDING = '__kettuExtAction'
+
+export type OverlayBindingMessage =
+  | { type: 'takeOver' }
+  | { type: 'handBack' }
+  | { type: 'overlayConflict'; conflictingHostId: string }
+
+/** Parses trusted isolated-world binding payloads emitted by the extension overlay script. */
+export function parseOverlayBindingPayload(payload: unknown): OverlayBindingMessage | null {
+  if (payload === 'takeOver' || payload === 'handBack') {
+    return { type: payload }
+  }
+  if (typeof payload !== 'string' || !payload.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(payload) as { type?: unknown; conflictingHostId?: unknown }
+    if (
+      parsed.type === 'overlayConflict' &&
+      typeof parsed.conflictingHostId === 'string' &&
+      parsed.conflictingHostId.trim().length > 0
+    ) {
+      return {
+        type: 'overlayConflict',
+        conflictingHostId: parsed.conflictingHostId.trim(),
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
 
 /** 护盾心跳租约超时毫秒数：若调试被用户取消或连接异常中断，超时自动自毁护盾避免锁死页面。 */
 export const OVERLAY_HEARTBEAT_TTL_MS = 4_500
@@ -23,11 +55,13 @@ export function buildOverlayInstallScript(): string {
     window.__kettuExtOverlayReady = true;
 
     const HOST_ID = ${JSON.stringify(OVERLAY_HOST_ID)};
+    const PEER_HOST_ID = ${JSON.stringify(DIRECT_OVERLAY_HOST_ID)};
     const ACTION_BINDING = ${JSON.stringify(OVERLAY_ACTION_BINDING)};
     const HEARTBEAT_TTL_MS = ${OVERLAY_HEARTBEAT_TTL_MS};
     const BUBBLE_MS = 2600;
     const WHEEL_NUDGE_THROTTLE_MS = 450;
     const KEY_NUDGE_THROTTLE_MS = 450;
+    const CONFLICT_THROTTLE_MS = 1000;
 
     let current = { kind: 'idle', agentName: 'Kettu Agent', reason: '', locale: '' };
     let injectingDepth = 0;
@@ -38,6 +72,8 @@ export function buildOverlayInstallScript(): string {
     let lastWheelNudge = 0;
     let lastKeyNudge = 0;
     let bubbleVisible = false;
+    let lastConflictNode = null;
+    let lastConflictReportAt = 0;
 
     const refs = {
       host: null,
@@ -95,6 +131,23 @@ export function buildOverlayInstallScript(): string {
         const fn = window[ACTION_BINDING];
         if (typeof fn === 'function') fn(action);
       } catch {}
+    }
+
+    function checkPeerOverlayConflict() {
+      const peer = document.getElementById(PEER_HOST_ID);
+      if (!peer) {
+        lastConflictNode = null;
+        return;
+      }
+      const now = Date.now();
+      if (peer === lastConflictNode && now - lastConflictReportAt < CONFLICT_THROTTLE_MS) {
+        return;
+      }
+      lastConflictNode = peer;
+      lastConflictReportAt = now;
+      // Never remove the peer host node from page DOM directly; report over the trusted
+      // isolated-world binding so the desktop main process arbitrates real ownership.
+      sendAction(JSON.stringify({ type: 'overlayConflict', conflictingHostId: PEER_HOST_ID }));
     }
 
     function hideBubble() {
@@ -194,6 +247,8 @@ export function buildOverlayInstallScript(): string {
       stopWatchdog();
       hideBubble();
       injectingDepth = 0;
+      lastConflictNode = null;
+      lastConflictReportAt = 0;
       current = { ...current, kind: 'idle' };
       const existing = document.getElementById(HOST_ID);
       if (existing) existing.remove();
@@ -386,6 +441,7 @@ export function buildOverlayInstallScript(): string {
       }
 
       ensureRoot();
+      checkPeerOverlayConflict();
       if (!refs.edge || !refs.pill) return;
 
       if (current.kind === 'agent') {
@@ -534,6 +590,7 @@ export function buildOverlayInstallScript(): string {
     window.__kettuExtOverlayHeartbeat = () => {
       lastHeartbeat = Date.now();
     };
+    checkPeerOverlayConflict();
     return true;
   })()`
 }
