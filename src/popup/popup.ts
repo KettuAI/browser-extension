@@ -7,6 +7,7 @@ import type {
   PopupSnapshot,
   ServiceWorkerPushMessage,
 } from '../shared/protocol'
+import { resolveTabControlState } from '../shared/tab-control'
 import { normalizeVersionLabel, shouldShowExtensionUpdate } from '../shared/update-notice'
 
 const isZh = (chrome.i18n?.getUILanguage?.() || navigator.language || '').toLowerCase().startsWith('zh')
@@ -352,15 +353,11 @@ function render(snap: PopupSnapshot): void {
   if (!root) return
   root.textContent = ''
 
-  const agentName = snap.desktop.agentName || 'Agent'
   const tab = snap.currentTab
   const tabId = tab?.tabId ?? null
-  const isCurrentControlled =
-    tabId !== null &&
-    (snap.desktop.activeTabId === tabId ||
-      snap.attachedTabIds.includes(tabId) ||
-      snap.desktop.ownedTabIds.includes(tabId) ||
-      snap.desktop.sharedTabIds.includes(tabId))
+  const tabControl = resolveTabControlState(snap.desktop, tabId)
+  const agentName = tabControl.agentName || snap.desktop.agentName || 'Agent'
+  const sessionTitle = tabControl.sessionTitle ?? snap.desktop.sessionTitle
 
   // State 4: Disconnected / Kettu desktop not running.
   if (!snap.connected) {
@@ -409,7 +406,7 @@ function render(snap: PopupSnapshot): void {
   }
 
   // State 2: Agent actively operating this tab.
-  if (snap.desktop.controlKind === 'agent' && isCurrentControlled && tabId !== null) {
+  if (tabControl.kind === 'agent' && tabId !== null) {
     root.append(renderHead(copy.debugging, 'k-badge--fox'))
     const body = el('div', { className: 'pop-body' })
     const statusBar = el(
@@ -450,9 +447,9 @@ function render(snap: PopupSnapshot): void {
     return
   }
 
-  // State 3: User took over / agent asking user for a step.
-  if ((snap.desktop.controlKind === 'you' || snap.desktop.controlKind === 'asks') && isCurrentControlled) {
-    const isAsks = snap.desktop.controlKind === 'asks'
+  // State 3: User took over / agent asking user for a step on this tab.
+  if ((tabControl.kind === 'you' || tabControl.kind === 'asks') && tabId !== null) {
+    const isAsks = tabControl.kind === 'asks'
     root.append(
       renderHead(
         isAsks ? copy.asksYou : copy.youTookOver,
@@ -465,7 +462,7 @@ function render(snap: PopupSnapshot): void {
       { className: `pop-status-bar ${isAsks ? 'pop-status-bar--asks' : 'pop-status-bar--you'}` },
       el('span', {
         className: 'truncate',
-        text: isAsks ? snap.desktop.controlReason || copy.asksYou : copy.youWaiting(agentName),
+        text: isAsks ? tabControl.reason || copy.asksYou : copy.youWaiting(agentName),
       }),
     )
     const actions = el('div', { className: 'row-flex' })
@@ -478,11 +475,11 @@ function render(snap: PopupSnapshot): void {
     handBackBtn.type = 'button'
     handBackBtn.style.flex = '1.2'
     handBackBtn.addEventListener('click', () => {
-      void send({ type: 'popup:handBack', tabId: tabId ?? undefined }).then(() => refresh())
+      void send({ type: 'popup:handBack', tabId }).then(() => refresh())
     })
     actions.append(handBackBtn)
 
-    if (tabId !== null && snap.desktop.sharedTabIds.includes(tabId)) {
+    if (snap.desktop.sharedTabIds.includes(tabId)) {
       const revokeBtn = el('button', { className: 'k-btn k-btn--secondary', text: copy.revokeShare })
       revokeBtn.type = 'button'
       revokeBtn.style.flex = '0.8'
@@ -499,7 +496,7 @@ function render(snap: PopupSnapshot): void {
         snap,
         copy.openKettu,
         () => void send({ type: 'popup:focusKettu' }),
-        snap.desktop.sessionTitle ? `${snap.profileName} · ${snap.desktop.sessionTitle}` : undefined,
+        sessionTitle ? `${snap.profileName} · ${sessionTitle}` : undefined,
       ),
     )
     return
