@@ -20,6 +20,11 @@ import {
   type ServiceWorkerPushMessage,
 } from '../shared/protocol'
 import {
+  computeExtensionBadges,
+  inspectDebuggerDetachMessage,
+  type DetachInspectProbes,
+} from '../shared/tab-control'
+import {
   OVERLAY_ACTION_BINDING,
   buildOverlayHeartbeatScript,
   buildOverlayInstallScript,
@@ -56,6 +61,16 @@ let desktopState: ExtDesktopState = { ...EMPTY_DESKTOP_STATE }
 const reassembler = new ChunkReassembler()
 const targetTracker = new TabTargetTracker()
 const attachedTabs = new Set<number>()
+/** Tabs currently undergoing extension-initiated `chrome.debugger.detach` so `onDetach` never flags user takeover. */
+const selfDetachingTabs = new Set<number>()
+/** In-flight `onDetach` context probes awaited by `attachDebugger` to guarantee strict event ordering. */
+const pendingDetachInspects = new Map<number, Promise<void>>()
+/** Live active tab ID per browser window tracked from `chrome.tabs.onActivated` and tab queries. */
+const activeTabByWindow = new Map<number, number>()
+/** Last known OS-focused browser window ID (`null` when no browser window has focus). */
+let focusedWindowId: number | null = null
+/** Tabs currently carrying a per-tab controlled action badge override. */
+let badgedControlTabs = new Set<number>()
 const overlayWorlds = new Map<number, number>()
 /** 缓存每个标签页最新的覆盖层状态，供页面导航重装护盾与心跳续约使用。 */
 const overlayStates = new Map<number, OverlayState>()
@@ -318,6 +333,10 @@ async function setOverlayInjectingInTab(tabId: number, active: boolean): Promise
 }
 
 async function attachDebugger(tabId: number): Promise<void> {
+  const pendingDetach = pendingDetachInspects.get(tabId)
+  if (pendingDetach) {
+    await pendingDetach
+  }
   if (attachedTabs.has(tabId)) return
   await chrome.debugger.attach({ tabId }, DEBUGGER_VERSION)
   attachedTabs.add(tabId)
@@ -348,7 +367,12 @@ async function detachDebugger(tabId: number): Promise<void> {
   }
   overlayWorlds.delete(tabId)
   attachedTabs.delete(tabId)
-  await chrome.debugger.detach({ tabId }).catch(() => {})
+  selfDetachingTabs.add(tabId)
+  try {
+    await chrome.debugger.detach({ tabId }).catch(() => {})
+  } finally {
+    selfDetachingTabs.delete(tabId)
+  }
   await updateBadge()
   notifyPopups()
 }
@@ -371,6 +395,11 @@ async function handleRequest(
           chrome.tabs.query({}),
           targetTracker.refreshAll(),
         ])
+        for (const t of tabs) {
+          if (t.active && t.id !== undefined && t.windowId !== undefined) {
+            activeTabByWindow.set(t.windowId, t.id)
+          }
+        }
         const mapped = (
           await Promise.all(
             tabs.map((t) =>
@@ -386,6 +415,7 @@ async function handleRequest(
         const active = params.active !== false
         const created = await chrome.tabs.create({ url, active })
         if (created.id !== undefined && created.windowId !== undefined) {
+          if (active) activeTabByWindow.set(created.windowId, created.id)
           await ensureKettuTabGroup(created.windowId, created.id).catch(() => {})
         }
         const refreshed = created.id !== undefined ? await chrome.tabs.get(created.id) : created
@@ -398,6 +428,7 @@ async function handleRequest(
         const tabId = Number(params.tabId)
         const tab = await chrome.tabs.update(tabId, { active: true })
         if (tab?.windowId !== undefined) {
+          activeTabByWindow.set(tab.windowId, tabId)
           await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {})
         }
         result = { ok: true }
@@ -500,25 +531,24 @@ async function handleRequest(
 }
 
 async function updateBadge(): Promise<void> {
-  let color = '#94a3b8'
-  let text = ''
-  if (connected) {
-    if (desktopState.controlKind === 'agent') {
-      color = '#f2581b'
-      text = '●'
-    } else if (desktopState.controlKind === 'you') {
-      color = '#0284c7'
-      text = '●'
-    } else if (desktopState.controlKind === 'asks') {
-      color = '#d97706'
-      text = '!'
-    } else {
-      color = '#16a34a'
-      text = attachedTabs.size > 0 ? String(attachedTabs.size) : ''
-    }
-  }
-  await chrome.action.setBadgeBackgroundColor({ color }).catch(() => {})
-  await chrome.action.setBadgeText({ text }).catch(() => {})
+  const plan = computeExtensionBadges(connected, desktopState, badgedControlTabs)
+  badgedControlTabs = plan.nextBadgedTabIds
+
+  await chrome.action.setBadgeBackgroundColor({ color: plan.defaultBadge.color }).catch(() => {})
+  await chrome.action.setBadgeText({ text: plan.defaultBadge.text }).catch(() => {})
+
+  await Promise.all([
+    ...plan.clearTabIds.map(async (tabId) => {
+      await chrome.action
+        .setBadgeBackgroundColor({ tabId, color: plan.defaultBadge.color })
+        .catch(() => {})
+      await chrome.action.setBadgeText({ tabId, text: plan.defaultBadge.text }).catch(() => {})
+    }),
+    ...plan.tabBadges.map(async ({ tabId, color, text }) => {
+      await chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(() => {})
+      await chrome.action.setBadgeText({ tabId, text }).catch(() => {})
+    }),
+  ])
 }
 
 function scheduleReconnect(): void {
@@ -670,19 +700,110 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   })
 })
 
+const detachInspectProbes: DetachInspectProbes = {
+  getTab: async (tabId) => {
+    try {
+      return await chrome.tabs.get(tabId)
+    } catch {
+      return null
+    }
+  },
+  getWindow: async (windowId) => {
+    try {
+      return await chrome.windows.get(windowId)
+    } catch {
+      return null
+    }
+  },
+  getFocusedActiveTab: async () => {
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+      return activeTab ?? null
+    } catch {
+      return null
+    }
+  },
+  getDebuggerTargets: async () => {
+    try {
+      if (typeof chrome.debugger?.getTargets !== 'function') return []
+      return await chrome.debugger.getTargets()
+    } catch {
+      return []
+    }
+  },
+}
+
+function removeTrackedTab(tabId: number): void {
+  badgedControlTabs.delete(tabId)
+  for (const [windowId, activeId] of activeTabByWindow) {
+    if (activeId === tabId) activeTabByWindow.delete(windowId)
+  }
+}
+
 chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId
   if (tabId === undefined) return
+  const selfInitiated = selfDetachingTabs.has(tabId) || !attachedTabs.has(tabId)
+  const cachedTargetId = targetTracker.getCached(tabId)
   attachedTabs.delete(tabId)
   overlayWorlds.delete(tabId)
   overlayStates.delete(tabId)
   syncOverlayHeartbeatTimer()
-  sendNative({ type: 'debuggerDetached', tabId, reason })
+
+  const task = (async () => {
+    const msg = await inspectDebuggerDetachMessage({
+      tabId,
+      rawReason: reason,
+      selfInitiated,
+      targetId: cachedTargetId,
+      trackedActiveByWindow: activeTabByWindow,
+      trackedFocusedWindowId: focusedWindowId,
+      probes: detachInspectProbes,
+    })
+    if (connected && port) {
+      sendNative(msg)
+    }
+    await updateBadge()
+    notifyPopups()
+  })().finally(() => {
+    if (pendingDetachInspects.get(tabId) === task) {
+      pendingDetachInspects.delete(tabId)
+    }
+  })
+  pendingDetachInspects.set(tabId, task)
+})
+
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  activeTabByWindow.set(activeInfo.windowId, activeInfo.tabId)
+  if (connected) {
+    sendNative({
+      type: 'tabActivated',
+      tabId: activeInfo.tabId,
+      windowId: activeInfo.windowId,
+    })
+  }
   void updateBadge()
   notifyPopups()
 })
 
+if (chrome.windows?.onFocusChanged) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    focusedWindowId = windowId === chrome.windows.WINDOW_ID_NONE ? null : windowId
+    void updateBadge()
+  })
+}
+
+if (chrome.windows?.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    activeTabByWindow.delete(windowId)
+    if (focusedWindowId === windowId) focusedWindowId = null
+  })
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (tab.active && tab.windowId !== undefined) {
+    activeTabByWindow.set(tab.windowId, tabId)
+  }
   if (!connected) return
   if (!changeInfo.url && !changeInfo.title && changeInfo.status !== 'complete') return
   void (async () => {
@@ -693,6 +814,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  removeTrackedTab(tabId)
   targetTracker.remove(tabId)
   attachedTabs.delete(tabId)
   overlayWorlds.delete(tabId)
@@ -705,6 +827,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 })
 
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  badgedControlTabs.delete(removedTabId)
+  for (const [windowId, activeId] of activeTabByWindow) {
+    if (activeId === removedTabId) activeTabByWindow.set(windowId, addedTabId)
+  }
   attachedTabs.delete(removedTabId)
   overlayWorlds.delete(removedTabId)
   overlayStates.delete(removedTabId)
@@ -797,14 +923,15 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         return
       }
       case 'popup:takeOver': {
-        if (typeof req.tabId === 'number') {
-          const prev = overlayStates.get(req.tabId)
-          if (prev && prev.kind === 'agent') {
-            await updateOverlayInTab(req.tabId, { ...prev, kind: 'you' })
-          }
+        if (typeof req.tabId !== 'number') {
+          sendResponse({ ok: false, error: 'missing_tab' })
+          return
         }
-        const targetId =
-          typeof req.tabId === 'number' ? targetTracker.getCached(req.tabId) : undefined
+        const prev = overlayStates.get(req.tabId)
+        if (prev && prev.kind === 'agent') {
+          await updateOverlayInTab(req.tabId, { ...prev, kind: 'you' })
+        }
+        const targetId = targetTracker.getCached(req.tabId)
         sendNative({
           type: 'userAction',
           action: 'takeOver',
@@ -815,8 +942,11 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         return
       }
       case 'popup:handBack': {
-        const targetId =
-          typeof req.tabId === 'number' ? targetTracker.getCached(req.tabId) : undefined
+        if (typeof req.tabId !== 'number') {
+          sendResponse({ ok: false, error: 'missing_tab' })
+          return
+        }
+        const targetId = targetTracker.getCached(req.tabId)
         sendNative({
           type: 'userAction',
           action: 'handBack',
