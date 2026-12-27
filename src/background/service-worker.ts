@@ -7,6 +7,7 @@ import {
   type BrowserNavigatorHints,
   type DetectedBrowserInfo,
 } from '../shared/browser-info'
+import { summarizeKettuGroupTabs } from '../shared/kettu-group'
 import {
   EMPTY_DESKTOP_STATE,
   NATIVE_HOST_NAME,
@@ -806,6 +807,32 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   void updateBadge()
 })
 
+async function collectKettuGroupSummary(): Promise<{
+  total: number
+  closableIds: number[]
+  closableCount: number
+}> {
+  const allTabs = await chrome.tabs.query({})
+  const candidates: Array<{ tabId: number; inKettuGroup: boolean }> = []
+  for (const t of allTabs) {
+    if (t.id === undefined) continue
+    candidates.push({ tabId: t.id, inKettuGroup: await isTabInKettuGroup(t) })
+  }
+  return summarizeKettuGroupTabs(candidates, desktopState.sharedTabIds)
+}
+
+async function closeKettuGroupTabs(): Promise<void> {
+  const { closableIds } = await collectKettuGroupSummary()
+  if (closableIds.length === 0) return
+  await Promise.all(closableIds.map((tabId) => detachDebugger(tabId)))
+  await chrome.tabs.remove(closableIds).catch(async () => {
+    // Fall back to removing individually if a tab closed concurrently.
+    await Promise.all(closableIds.map((tabId) => chrome.tabs.remove(tabId).catch(() => {})))
+  })
+  await updateBadge()
+  notifyPopups()
+}
+
 async function buildPopupSnapshot(): Promise<PopupSnapshot> {
   await ensureIdentity()
   const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
@@ -815,11 +842,7 @@ async function buildPopupSnapshot(): Promise<PopupSnapshot> {
         activeTab.id !== undefined ? targetTracker.getCached(activeTab.id) : undefined,
       )
     : null
-  const allTabs = await chrome.tabs.query({})
-  let kettuGroupTabCount = 0
-  for (const t of allTabs) {
-    if (await isTabInKettuGroup(t)) kettuGroupTabCount++
-  }
+  const groupSummary = await collectKettuGroupSummary()
   const connSnap = nativeConnection.getSnapshot()
   return {
     connected: connSnap.connected,
@@ -833,7 +856,8 @@ async function buildPopupSnapshot(): Promise<PopupSnapshot> {
     lastError: connSnap.lastError,
     desktop: desktopState,
     currentTab,
-    kettuGroupTabCount,
+    kettuGroupTabCount: groupSummary.total,
+    kettuGroupClosableCount: groupSummary.closableCount,
     attachedTabIds: [...attachedTabs],
   }
 }
@@ -921,6 +945,10 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         sendResponse({ ok: true })
         return
       }
+      case 'popup:closeKettuGroupTabs':
+        await closeKettuGroupTabs()
+        sendResponse(await buildPopupSnapshot())
+        return
       case 'popup:reconnect':
         await nativeConnection.connect('manual', true)
         sendResponse(await buildPopupSnapshot())
