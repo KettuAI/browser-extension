@@ -258,6 +258,8 @@ export interface PopupSnapshot {
   desktop: ExtDesktopState
   currentTab: ExtTabInfo | null
   kettuGroupTabCount: number
+  /** Number of tabs inside the Kettu group safe to close (excludes user-shared tabs). */
+  kettuGroupClosableCount: number
   attachedTabIds: number[]
 }
 
@@ -268,6 +270,7 @@ export type PopupRequest =
   | { type: 'popup:takeOver'; tabId?: number }
   | { type: 'popup:handBack'; tabId?: number }
   | { type: 'popup:detachTab'; tabId: number }
+  | { type: 'popup:closeKettuGroupTabs' }
   | { type: 'popup:reconnect' }
   | { type: 'popup:renameProfile'; profileName: string }
   | { type: 'popup:focusKettu' }
