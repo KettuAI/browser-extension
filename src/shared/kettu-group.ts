@@ -52,3 +52,17 @@ export function summarizeKettuGroupTabs(
     closableCount: closableIds.length,
   }
 }
+
+export interface KettuTabGroupLike {
+  windowId: number
+  title?: string
+}
+
+/** Returns true only when a cached tab group still belongs to the window and keeps the Kettu title. */
+export function isReusableKettuTabGroup(
+  group: KettuTabGroupLike,
+  windowId: number,
+  expectedTitle = 'Kettu',
+): boolean {
+  return group.windowId === windowId && group.title === expectedTitle
+}
