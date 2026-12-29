@@ -678,14 +678,15 @@ function applySnapshot(snap: PopupSnapshot): void {
   render(snap)
 }
 
-async function refresh(): Promise<void> {
+async function refresh(wake = false): Promise<void> {
+  const req: PopupRequest = wake ? { type: 'popup:getSnapshot', wake: true } : { type: 'popup:getSnapshot' }
   try {
-    const snap = (await send({ type: 'popup:getSnapshot' })) as PopupSnapshot
+    const snap = (await send(req)) as PopupSnapshot
     applySnapshot(snap)
   } catch {
     // Service worker starting up; retry once shortly.
     setTimeout(() => {
-      void send({ type: 'popup:getSnapshot' })
+      void send(req)
         .then((snap) => applySnapshot(snap as PopupSnapshot))
         .catch(() => {})
     }, 250)
@@ -699,4 +700,4 @@ chrome.runtime.onMessage.addListener((msg: ServiceWorkerPushMessage) => {
   }
 })
 
-void refresh()
+void refresh(true)

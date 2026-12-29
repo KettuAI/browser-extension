@@ -264,7 +264,7 @@ export interface PopupSnapshot {
 }
 
 export type PopupRequest =
-  | { type: 'popup:getSnapshot' }
+  | { type: 'popup:getSnapshot'; wake?: boolean }
   | { type: 'popup:shareTab'; tabId: number }
   | { type: 'popup:revokeTab'; tabId: number }
   | { type: 'popup:takeOver'; tabId?: number }
