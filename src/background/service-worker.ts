@@ -20,8 +20,11 @@ import {
 } from '../shared/protocol'
 import {
   TabOperationQueue,
+  clearTabBadgeOverride,
   computeExtensionBadges,
+  createSerialQueue,
   inspectDebuggerDetachMessage,
+  type BadgeClearApi,
   type DetachInspectProbes,
 } from '../shared/tab-control'
 import { NativeConnectionManager } from './native-connection'
@@ -62,6 +65,7 @@ const activeTabByWindow = new Map<number, number>()
 let focusedWindowId: number | null = null
 /** Tabs currently carrying a per-tab controlled action badge override. */
 let badgedControlTabs = new Set<number>()
+const enqueueBadgeUpdate = createSerialQueue()
 const overlayWorlds = new Map<number, number>()
 /** 缓存每个标签页最新的覆盖层状态，供页面导航重装护盾与心跳续约使用。 */
 const overlayStates = new Map<number, OverlayState>()
@@ -517,7 +521,8 @@ async function handleRequest(
   }
 }
 
-async function updateBadge(): Promise<void> {
+const updateBadge = () => enqueueBadgeUpdate(updateBadgeUnlocked)
+async function updateBadgeUnlocked(): Promise<void> {
   const plan = computeExtensionBadges(nativeConnection.isConnected, desktopState, badgedControlTabs)
   badgedControlTabs = plan.nextBadgedTabIds
 
@@ -525,12 +530,7 @@ async function updateBadge(): Promise<void> {
   await chrome.action.setBadgeText({ text: plan.defaultBadge.text }).catch(() => {})
 
   await Promise.all([
-    ...plan.clearTabIds.map(async (tabId) => {
-      await chrome.action
-        .setBadgeBackgroundColor({ tabId, color: plan.defaultBadge.color })
-        .catch(() => {})
-      await chrome.action.setBadgeText({ tabId, text: plan.defaultBadge.text }).catch(() => {})
-    }),
+    ...plan.clearTabIds.map((tabId) => clearTabBadgeOverride(chrome.action as unknown as BadgeClearApi, tabId)),
     ...plan.tabBadges.map(async ({ tabId, color, text }) => {
       await chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(() => {})
       await chrome.action.setBadgeText({ tabId, text }).catch(() => {})

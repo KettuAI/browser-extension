@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { EMPTY_DESKTOP_STATE, type ExtDesktopState } from './protocol'
 import {
   TabOperationQueue,
+  clearTabBadgeOverride,
   computeExtensionBadges,
+  createSerialQueue,
   inspectDebuggerDetachMessage,
   resolveTabControlState,
   type DetachInspectProbes,
@@ -164,6 +166,24 @@ describe('computeExtensionBadges', () => {
     const plan = computeExtensionBadges(true, legacyState, new Set())
     expect(plan.defaultBadge).toEqual({ color: '#16a34a', text: '' })
     expect(plan.tabBadges).toEqual([{ tabId: 55, color: '#f2581b', text: '●' }])
+  })
+
+  it('clears per-tab text with null so tabs inherit global badges and serializes updates', async () => {
+    const calls: Array<{ tabId?: number; text: string | null }> = []
+    await clearTabBadgeOverride({ setBadgeText: async (d) => { calls.push(d) } }, 40)
+    expect(calls).toEqual([{ tabId: 40, text: null }])
+    await expect(clearTabBadgeOverride({ setBadgeText: async () => { throw new Error('gone') } }, 41)).resolves.toBeUndefined()
+    const enqueue = createSerialQueue()
+    const order: string[] = []
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r })
+    const first = enqueue(async () => { order.push('1:start'); await gate; order.push('1:end') })
+    const second = enqueue(async () => { order.push('2:run') })
+    await Promise.resolve(); expect(order).toEqual(['1:start'])
+    release(); await Promise.all([first, second])
+    expect(order).toEqual(['1:start', '1:end', '2:run'])
+    await expect(enqueue(async () => { throw new Error('fail') })).rejects.toThrow('fail')
+    await enqueue(async () => { order.push('3:after') })
+    expect(order.at(-1)).toBe('3:after')
   })
 })
 

@@ -321,3 +321,16 @@ export class TabOperationQueue {
     return next
   }
 }
+
+export interface BadgeClearApi { setBadgeText(details: { tabId?: number; text: string | null }): Promise<void> }
+
+/** Clears a per-tab badge override via `text: null` so the tab inherits global badge updates. */
+export async function clearTabBadgeOverride(action: BadgeClearApi, tabId: number): Promise<void> {
+  try { await action.setBadgeText({ tabId, text: null }) } catch {}
+}
+
+/** Serializes async updates so an earlier slow update cannot overwrite newer state. */
+export function createSerialQueue(): (task: () => Promise<void>) => Promise<void> {
+  let tail: Promise<void> = Promise.resolve()
+  return (task) => { const next = tail.then(task, task); tail = next.catch(() => {}); return next }
+}
