@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { EMPTY_DESKTOP_STATE, type ExtDesktopState } from './protocol'
 import {
+  TabOperationQueue,
+  clearTabBadgeOverride,
   computeExtensionBadges,
+  createSerialQueue,
   inspectDebuggerDetachMessage,
   resolveTabControlState,
   type DetachInspectProbes,
@@ -163,6 +166,24 @@ describe('computeExtensionBadges', () => {
     const plan = computeExtensionBadges(true, legacyState, new Set())
     expect(plan.defaultBadge).toEqual({ color: '#16a34a', text: '' })
     expect(plan.tabBadges).toEqual([{ tabId: 55, color: '#f2581b', text: '●' }])
+  })
+
+  it('clears per-tab text with null so tabs inherit global badges and serializes updates', async () => {
+    const calls: Array<{ tabId?: number; text: string | null }> = []
+    await clearTabBadgeOverride({ setBadgeText: async (d) => { calls.push(d) } }, 40)
+    expect(calls).toEqual([{ tabId: 40, text: null }])
+    await expect(clearTabBadgeOverride({ setBadgeText: async () => { throw new Error('gone') } }, 41)).resolves.toBeUndefined()
+    const enqueue = createSerialQueue()
+    const order: string[] = []
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r })
+    const first = enqueue(async () => { order.push('1:start'); await gate; order.push('1:end') })
+    const second = enqueue(async () => { order.push('2:run') })
+    await Promise.resolve(); expect(order).toEqual(['1:start'])
+    release(); await Promise.all([first, second])
+    expect(order).toEqual(['1:start', '1:end', '2:run'])
+    await expect(enqueue(async () => { throw new Error('fail') })).rejects.toThrow('fail')
+    await enqueue(async () => { order.push('3:after') })
+    expect(order.at(-1)).toBe('3:after')
   })
 })
 
@@ -374,5 +395,26 @@ describe('inspectDebuggerDetachMessage', () => {
     expect(goneOnCancel.tabActive).toBe(false)
     expect(goneOnCancel.windowFocused).toBe(false)
     expect(goneOnCancel.activeTabId).toBe(25)
+  })
+})
+
+describe('TabOperationQueue', () => {
+  it('serializes per-tab attach/detach without blocking other tabs or wedging on error', async () => {
+    const q = new TabOperationQueue()
+    const attached = new Set<number>()
+    const log: string[] = []
+    let release!: () => void
+    const a1 = q.run(10, async () => { log.push('a1:start'); await new Promise<void>((r) => { release = r }); attached.add(10); log.push('a1:done') })
+    const a2 = q.run(10, async () => { if (!attached.has(10)) log.push('a2:dup') })
+    const d1 = q.run(10, async () => { if (attached.delete(10)) log.push('d1:done') })
+    await q.run(20, async () => { log.push('t20:done') })
+    expect(log).toEqual(['a1:start', 't20:done'])
+    expect(q.activeTabIds()).toEqual([10])
+    release()
+    await Promise.all([a1, a2, d1])
+    expect(log).toEqual(['a1:start', 't20:done', 'a1:done', 'd1:done'])
+    expect([attached.has(10), q.activeTabIds()]).toEqual([false, []])
+    await expect(q.run(10, async () => { throw new Error('boom') })).rejects.toThrow('boom')
+    expect(await q.run(10, async () => 'ok')).toBe('ok')
   })
 })

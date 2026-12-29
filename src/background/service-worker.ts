@@ -7,23 +7,27 @@ import {
   type BrowserNavigatorHints,
   type DetectedBrowserInfo,
 } from '../shared/browser-info'
-import { ChunkReassembler, encodeFrames } from '../shared/framing'
+import { isReusableKettuTabGroup, summarizeKettuGroupTabs } from '../shared/kettu-group'
 import {
   EMPTY_DESKTOP_STATE,
   NATIVE_HOST_NAME,
   type ExtDesktopState,
   type ExtTabInfo,
   type ExtensionToHostMessage,
-  type HostToExtensionMessage,
   type PopupRequest,
   type PopupSnapshot,
   type ServiceWorkerPushMessage,
 } from '../shared/protocol'
 import {
+  TabOperationQueue,
+  clearTabBadgeOverride,
   computeExtensionBadges,
+  createSerialQueue,
   inspectDebuggerDetachMessage,
+  type BadgeClearApi,
   type DetachInspectProbes,
 } from '../shared/tab-control'
+import { NativeConnectionManager } from './native-connection'
 import {
   OVERLAY_ACTION_BINDING,
   buildOverlayHeartbeatScript,
@@ -39,27 +43,17 @@ declare const __KETTU_EXT_VERSION__: string
 
 const STORAGE_INSTANCE_ID = 'kettu.instanceId'
 const STORAGE_PROFILE_NAME = 'kettu.profileName'
-const KEEPALIVE_ALARM = 'kettu-native-keepalive'
 const KETTU_GROUP_TITLE = 'Kettu'
 const KETTU_GROUP_COLOR: chrome.tabGroups.ColorEnum = 'orange'
 
 const DEBUGGER_VERSION = '1.3'
 
-let port: chrome.runtime.Port | null = null
-let connected = false
-let connecting = false
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-let reconnectDelayMs = 1000
-let hostVersion: string | null = null
-let ipcPath = '~/.kettu/browser.sock'
-let lastError: string | null = null
-
 let instanceId = ''
 let profileName = 'Default'
 let desktopState: ExtDesktopState = { ...EMPTY_DESKTOP_STATE }
 
-const reassembler = new ChunkReassembler()
 const targetTracker = new TabTargetTracker()
+const debuggerQueue = new TabOperationQueue()
 const attachedTabs = new Set<number>()
 /** Tabs currently undergoing extension-initiated `chrome.debugger.detach` so `onDetach` never flags user takeover. */
 const selfDetachingTabs = new Set<number>()
@@ -71,6 +65,7 @@ const activeTabByWindow = new Map<number, number>()
 let focusedWindowId: number | null = null
 /** Tabs currently carrying a per-tab controlled action badge override. */
 let badgedControlTabs = new Set<number>()
+const enqueueBadgeUpdate = createSerialQueue()
 const overlayWorlds = new Map<number, number>()
 /** 缓存每个标签页最新的覆盖层状态，供页面导航重装护盾与心跳续约使用。 */
 const overlayStates = new Map<number, OverlayState>()
@@ -105,15 +100,7 @@ async function ensureIdentity(): Promise<void> {
 }
 
 function sendNative(msg: ExtensionToHostMessage): void {
-  if (!port) return
-  try {
-    for (const frame of encodeFrames(msg)) {
-      port.postMessage(frame)
-    }
-  } catch (err) {
-    lastError = err instanceof Error ? err.message : String(err)
-    handleDisconnect()
-  }
+  nativeConnection.send(msg)
 }
 
 /** 通知当前已打开的 Popup 立即刷新视图（无 Popup 打开时静默忽略）。 */
@@ -129,8 +116,9 @@ async function isTabInKettuGroup(tab: chrome.tabs.Tab): Promise<boolean> {
   try {
     const group = await chrome.tabGroups.get(tab.groupId)
     const match = group.title === KETTU_GROUP_TITLE
-    if (match && tab.windowId !== undefined) {
-      kettuGroupByWindow.set(tab.windowId, group.id)
+    if (tab.windowId !== undefined) {
+      if (match) kettuGroupByWindow.set(tab.windowId, group.id)
+      else if (kettuGroupByWindow.get(tab.windowId) === group.id) kettuGroupByWindow.delete(tab.windowId)
     }
     return match
   } catch {
@@ -163,10 +151,11 @@ async function ensureKettuTabGroup(windowId: number, tabId: number): Promise<num
   if (cached !== undefined) {
     try {
       const existing = await chrome.tabGroups.get(cached)
-      if (existing.windowId === windowId) {
+      if (isReusableKettuTabGroup(existing, windowId, KETTU_GROUP_TITLE)) {
         const groupedId = await chrome.tabs.group({ groupId: existing.id, tabIds: [tabId] })
         return groupedId
       }
+      kettuGroupByWindow.delete(windowId)
     } catch {
       kettuGroupByWindow.delete(windowId)
     }
@@ -332,7 +321,8 @@ async function setOverlayInjectingInTab(tabId: number, active: boolean): Promise
   }
 }
 
-async function attachDebugger(tabId: number): Promise<void> {
+const attachDebugger = (tabId: number) => debuggerQueue.run(tabId, () => attachDebuggerUnlocked(tabId))
+async function attachDebuggerUnlocked(tabId: number): Promise<void> {
   const pendingDetach = pendingDetachInspects.get(tabId)
   if (pendingDetach) {
     await pendingDetach
@@ -347,7 +337,8 @@ async function attachDebugger(tabId: number): Promise<void> {
   notifyPopups()
 }
 
-async function detachDebugger(tabId: number): Promise<void> {
+const detachDebugger = (tabId: number) => debuggerQueue.run(tabId, () => detachDebuggerUnlocked(tabId))
+async function detachDebuggerUnlocked(tabId: number): Promise<void> {
   if (!attachedTabs.has(tabId)) {
     overlayWorlds.delete(tabId)
     overlayStates.delete(tabId)
@@ -378,7 +369,7 @@ async function detachDebugger(tabId: number): Promise<void> {
 }
 
 async function detachAllDebuggers(): Promise<void> {
-  const ids = [...attachedTabs]
+  const ids = [...new Set([...attachedTabs, ...debuggerQueue.activeTabIds()])]
   await Promise.all(ids.map((id) => detachDebugger(id)))
 }
 
@@ -530,20 +521,16 @@ async function handleRequest(
   }
 }
 
-async function updateBadge(): Promise<void> {
-  const plan = computeExtensionBadges(connected, desktopState, badgedControlTabs)
+const updateBadge = () => enqueueBadgeUpdate(updateBadgeUnlocked)
+async function updateBadgeUnlocked(): Promise<void> {
+  const plan = computeExtensionBadges(nativeConnection.isConnected, desktopState, badgedControlTabs)
   badgedControlTabs = plan.nextBadgedTabIds
 
   await chrome.action.setBadgeBackgroundColor({ color: plan.defaultBadge.color }).catch(() => {})
   await chrome.action.setBadgeText({ text: plan.defaultBadge.text }).catch(() => {})
 
   await Promise.all([
-    ...plan.clearTabIds.map(async (tabId) => {
-      await chrome.action
-        .setBadgeBackgroundColor({ tabId, color: plan.defaultBadge.color })
-        .catch(() => {})
-      await chrome.action.setBadgeText({ tabId, text: plan.defaultBadge.text }).catch(() => {})
-    }),
+    ...plan.clearTabIds.map((tabId) => clearTabBadgeOverride(chrome.action as unknown as BadgeClearApi, tabId)),
     ...plan.tabBadges.map(async ({ tabId, color, text }) => {
       await chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(() => {})
       await chrome.action.setBadgeText({ tabId, text }).catch(() => {})
@@ -551,90 +538,13 @@ async function updateBadge(): Promise<void> {
   ])
 }
 
-function scheduleReconnect(): void {
-  if (reconnectTimer) return
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null
-    void connectNative()
-  }, reconnectDelayMs)
-  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000)
-}
-
-function handleDisconnect(): void {
-  const errMsg = chrome.runtime.lastError?.message
-  if (errMsg && !lastError) {
-    lastError = errMsg
-  }
-  port = null
-  connected = false
-  connecting = false
-  desktopState = { ...EMPTY_DESKTOP_STATE }
-  reassembler.clear()
-  targetTracker.clear()
-  void detachAllDebuggers()
-  void updateBadge()
-  notifyPopups()
-  scheduleReconnect()
-}
-
-async function connectNative(immediate = false): Promise<void> {
-  await ensureIdentity()
-  if (port) return
-  if (immediate && reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-    reconnectDelayMs = 1000
-  }
-  connecting = true
-  lastError = null
-  try {
-    const nextPort = chrome.runtime.connectNative(NATIVE_HOST_NAME)
-    port = nextPort
-    nextPort.onMessage.addListener((raw) => {
-      const msg = reassembler.push(raw) as HostToExtensionMessage | null
-      if (!msg || typeof msg !== 'object') return
-      switch (msg.type) {
-        case 'host_offline':
-          hostVersion = msg.hostVersion
-          ipcPath = msg.ipcPath
-          lastError = msg.error
-          connected = false
-          connecting = false
-          void updateBadge()
-          notifyPopups()
-          break
-        case 'welcome':
-          connected = true
-          connecting = false
-          reconnectDelayMs = 1000
-          lastError = null
-          if (msg.ipcPath) ipcPath = msg.ipcPath
-          desktopState = { ...msg.state, connected: true, appVersion: msg.appVersion }
-          void updateBadge()
-          notifyPopups()
-          break
-        case 'stateSync':
-          desktopState = { ...msg.state, connected: true }
-          void updateBadge()
-          notifyPopups()
-          break
-        case 'req':
-          void handleRequest(msg.id, msg.method, msg.params)
-          break
-        case 'ping':
-          sendNative({ type: 'pong', ts: msg.ts })
-          break
-      }
-    })
-    nextPort.onDisconnect.addListener(() => {
-      if (port === nextPort) {
-        handleDisconnect()
-      }
-    })
-
+const nativeConnection = new NativeConnectionManager({
+  connectNative: (hostName) => chrome.runtime.connectNative(hostName),
+  getRuntimeLastError: () => chrome.runtime.lastError?.message,
+  getIdentity: async () => {
+    await ensureIdentity()
     const browser = detectBrowserInfo()
-    sendNative({
-      type: 'hello',
+    return {
       instanceId,
       profileName,
       ...(browser.browserId ? { browserId: browser.browserId } : {}),
@@ -642,16 +552,60 @@ async function connectNative(immediate = false): Promise<void> {
       browserVersion: browser.version,
       extensionVersion: __KETTU_EXT_VERSION__,
       extensionId: chrome.runtime.id,
-    })
-  } catch (err) {
-    port = null
-    connecting = false
-    connected = false
-    lastError = err instanceof Error ? err.message : String(err)
+    }
+  },
+  touchPlatformKeepalive: () =>
+    new Promise<void>((resolve) => {
+      if (typeof chrome.runtime?.getPlatformInfo !== 'function') {
+        resolve()
+        return
+      }
+      chrome.runtime.getPlatformInfo(() => {
+        void chrome.runtime.lastError
+        resolve()
+      })
+    }),
+  alarms: chrome.alarms
+    ? {
+        get: (name) => chrome.alarms.get(name),
+        create: (name, info) => chrome.alarms.create(name, info),
+      }
+    : undefined,
+  sessionStorage: chrome.storage?.session
+    ? {
+        get: (key) => chrome.storage.session.get(key),
+        set: (items) => chrome.storage.session.set(items),
+      }
+    : undefined,
+  log: (level, message, data) => {
+    const fn = level === 'warn' ? console.warn : console.info
+    fn(`[kettu-ext] ${message}`, data ?? '')
+  },
+  onWelcome: (msg) => {
+    desktopState = { ...msg.state, connected: true, appVersion: msg.appVersion }
     void updateBadge()
-    scheduleReconnect()
-  }
-}
+    notifyPopups()
+  },
+  onStateSync: (state) => {
+    desktopState = { ...state, connected: true }
+    void updateBadge()
+    notifyPopups()
+  },
+  onRequest: (id, method, params) => {
+    void handleRequest(id, method, params)
+  },
+  onOffline: () => {
+    void updateBadge()
+    notifyPopups()
+  },
+  onDisconnect: () => {
+    desktopState = { ...EMPTY_DESKTOP_STATE }
+    targetTracker.clear()
+    void detachAllDebuggers()
+    void updateBadge()
+    notifyPopups()
+  },
+})
 
 // 调试器事件监听：转发 CDP 事件并处理隔离世界内按钮发起的显式接管/交还动作。
 chrome.debugger.onEvent.addListener((source, method, params) => {
@@ -760,7 +714,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
       trackedFocusedWindowId: focusedWindowId,
       probes: detachInspectProbes,
     })
-    if (connected && port) {
+    if (nativeConnection.isConnected && nativeConnection.hasPort) {
       sendNative(msg)
     }
     await updateBadge()
@@ -775,12 +729,14 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
   activeTabByWindow.set(activeInfo.windowId, activeInfo.tabId)
-  if (connected) {
+  if (nativeConnection.isConnected) {
     sendNative({
       type: 'tabActivated',
       tabId: activeInfo.tabId,
       windowId: activeInfo.windowId,
     })
+  } else {
+    nativeConnection.handleBrowserActivity('tab_activated')
   }
   void updateBadge()
   notifyPopups()
@@ -789,6 +745,9 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 if (chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
     focusedWindowId = windowId === chrome.windows.WINDOW_ID_NONE ? null : windowId
+    if (focusedWindowId !== null && !nativeConnection.isConnected) {
+      nativeConnection.handleBrowserActivity('window_focused')
+    }
     void updateBadge()
   })
 }
@@ -804,12 +763,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (tab.active && tab.windowId !== undefined) {
     activeTabByWindow.set(tab.windowId, tabId)
   }
-  if (!connected) return
+  if (!nativeConnection.isConnected) return
   if (!changeInfo.url && !changeInfo.title && changeInfo.status !== 'complete') return
   void (async () => {
     const targetId = await targetTracker.resolve(tabId)
     const info = await toExtTabInfo(tab, targetId)
-    if (info && connected) sendNative({ type: 'tabUpdated', tab: info })
+    if (info && nativeConnection.isConnected) sendNative({ type: 'tabUpdated', tab: info })
   })()
 })
 
@@ -820,7 +779,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   overlayWorlds.delete(tabId)
   overlayStates.delete(tabId)
   syncOverlayHeartbeatTimer()
-  if (connected) {
+  if (nativeConnection.isConnected) {
     sendNative({ type: 'tabRemoved', tabId })
   }
   void updateBadge()
@@ -835,16 +794,16 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   overlayWorlds.delete(removedTabId)
   overlayStates.delete(removedTabId)
   syncOverlayHeartbeatTimer()
-  if (connected) {
+  if (nativeConnection.isConnected) {
     sendNative({ type: 'tabRemoved', tabId: removedTabId })
   }
   void (async () => {
     const targetId = await targetTracker.replace(removedTabId, addedTabId)
-    if (!connected) return
+    if (!nativeConnection.isConnected) return
     try {
       const tab = await chrome.tabs.get(addedTabId)
       const info = await toExtTabInfo(tab, targetId)
-      if (info && connected) {
+      if (info && nativeConnection.isConnected) {
         sendNative({ type: 'tabUpdated', tab: info })
       }
     } catch {
@@ -853,6 +812,32 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   })()
   void updateBadge()
 })
+
+async function collectKettuGroupSummary(): Promise<{
+  total: number
+  closableIds: number[]
+  closableCount: number
+}> {
+  const allTabs = await chrome.tabs.query({})
+  const candidates: Array<{ tabId: number; inKettuGroup: boolean }> = []
+  for (const t of allTabs) {
+    if (t.id === undefined) continue
+    candidates.push({ tabId: t.id, inKettuGroup: await isTabInKettuGroup(t) })
+  }
+  return summarizeKettuGroupTabs(candidates, desktopState.sharedTabIds)
+}
+
+async function closeKettuGroupTabs(): Promise<void> {
+  const { closableIds } = await collectKettuGroupSummary()
+  if (closableIds.length === 0) return
+  await Promise.all(closableIds.map((tabId) => detachDebugger(tabId)))
+  await chrome.tabs.remove(closableIds).catch(async () => {
+    // Fall back to removing individually if a tab closed concurrently.
+    await Promise.all(closableIds.map((tabId) => chrome.tabs.remove(tabId).catch(() => {})))
+  })
+  await updateBadge()
+  notifyPopups()
+}
 
 async function buildPopupSnapshot(): Promise<PopupSnapshot> {
   await ensureIdentity()
@@ -863,24 +848,22 @@ async function buildPopupSnapshot(): Promise<PopupSnapshot> {
         activeTab.id !== undefined ? targetTracker.getCached(activeTab.id) : undefined,
       )
     : null
-  const allTabs = await chrome.tabs.query({})
-  let kettuGroupTabCount = 0
-  for (const t of allTabs) {
-    if (await isTabInKettuGroup(t)) kettuGroupTabCount++
-  }
+  const groupSummary = await collectKettuGroupSummary()
+  const connSnap = nativeConnection.getSnapshot()
   return {
-    connected,
-    connecting,
+    connected: connSnap.connected,
+    connecting: connSnap.connecting,
     profileName,
     browserName: detectBrowserInfo().name,
     extensionVersion: __KETTU_EXT_VERSION__,
     hostName: NATIVE_HOST_NAME,
-    hostVersion: desktopState.appVersion ?? hostVersion,
-    ipcPath,
-    lastError,
+    hostVersion: desktopState.appVersion ?? connSnap.hostVersion,
+    ipcPath: connSnap.ipcPath,
+    lastError: connSnap.lastError,
     desktop: desktopState,
     currentTab,
-    kettuGroupTabCount,
+    kettuGroupTabCount: groupSummary.total,
+    kettuGroupClosableCount: groupSummary.closableCount,
     attachedTabIds: [...attachedTabs],
   }
 }
@@ -889,11 +872,11 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
   void (async () => {
     switch (req.type) {
       case 'popup:getSnapshot':
-        if (!port && !connecting) void connectNative(true)
+        nativeConnection.handlePopupSnapshot(req.wake === true)
         sendResponse(await buildPopupSnapshot())
         return
       case 'popup:shareTab': {
-        if (!connected || !port) {
+        if (!nativeConnection.isConnected || !nativeConnection.hasPort) {
           sendResponse({ ok: false, error: 'offline' })
           return
         }
@@ -908,7 +891,7 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         return
       }
       case 'popup:revokeTab': {
-        if (!connected || !port) {
+        if (!nativeConnection.isConnected || !nativeConnection.hasPort) {
           sendResponse({ ok: false, error: 'offline' })
           return
         }
@@ -968,9 +951,12 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         sendResponse({ ok: true })
         return
       }
+      case 'popup:closeKettuGroupTabs':
+        await closeKettuGroupTabs()
+        sendResponse(await buildPopupSnapshot())
+        return
       case 'popup:reconnect':
-        reconnectDelayMs = 1000
-        await connectNative(true)
+        await nativeConnection.connect('manual', true)
         sendResponse(await buildPopupSnapshot())
         return
       case 'popup:renameProfile':
@@ -984,7 +970,7 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
         sendResponse({ ok: true })
         return
       case 'popup:openExtensionUpdate':
-        if (!connected || !port) {
+        if (!nativeConnection.isConnected || !nativeConnection.hasPort) {
           sendResponse({ ok: false, error: 'offline' })
           return
         }
@@ -996,17 +982,17 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
   return true
 })
 
-chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 })
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== KEEPALIVE_ALARM) return
-  if (!port) void connectNative()
+  nativeConnection.handleAlarm(alarm.name)
 })
 
 chrome.runtime.onStartup.addListener(() => {
-  void connectNative(true)
+  void nativeConnection.ensureKeepaliveAlarm()
+  nativeConnection.handleBrowserActivity('startup')
 })
 chrome.runtime.onInstalled.addListener(() => {
-  void connectNative(true)
+  void nativeConnection.ensureKeepaliveAlarm()
+  nativeConnection.handleBrowserActivity('installed')
 })
 
-void connectNative(true)
+nativeConnection.start()

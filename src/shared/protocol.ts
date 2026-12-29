@@ -94,6 +94,19 @@ export interface ChunkEnvelope {
   data: string
 }
 
+export type ExtDisconnectInitiator = 'browser' | 'host' | 'desktop' | 'extension' | 'unknown'
+
+export interface ExtReconnectDiagnostics {
+  initiator: ExtDisconnectInitiator
+  reason: string
+  disconnectedAt?: number
+  gapMs?: number
+  previousConnectedAt?: number
+  hostExitCode?: number | null
+  trigger: string
+  swRestarted: boolean
+}
+
 export type HostToExtensionMessage =
   | ChunkEnvelope
   | {
@@ -101,11 +114,17 @@ export type HostToExtensionMessage =
       hostVersion: string
       ipcPath: string
       error: string
+      initiator?: ExtDisconnectInitiator
+      reason?: string
+      exitCode?: number | null
+      uptimeMs?: number
+      pid?: number
     }
   | {
       type: 'welcome'
       appVersion: string
       ipcPath?: string
+      heartbeatIntervalMs?: number
       state: ExtDesktopState
     }
   | {
@@ -122,6 +141,10 @@ export type HostToExtensionMessage =
       type: 'ping'
       ts: number
     }
+  | {
+      type: 'pong'
+      ts: number
+    }
 
 export type ExtensionToHostMessage =
   | ChunkEnvelope
@@ -129,12 +152,14 @@ export type ExtensionToHostMessage =
       type: 'hello'
       instanceId: string
       profileName: string
-      /** 扩展侧通过正向信号识别到的可选规范浏览器标识（旧版桌面端会忽略）。 */
+      /** Optional canonical browser ID inferred from positive signals (ignored by older desktops). */
       browserId?: string
       browserName: string
       browserVersion: string
       extensionVersion: string
       extensionId: string
+      /** Optional reconnect diagnostics from the previous disconnect or SW restart. */
+      reconnect?: ExtReconnectDiagnostics
     }
   | {
       type: 'reply'
@@ -212,6 +237,10 @@ export type ExtensionToHostMessage =
       conflictingHostId: string
     }
   | {
+      type: 'ping'
+      ts: number
+    }
+  | {
       type: 'pong'
       ts: number
     }
@@ -229,16 +258,19 @@ export interface PopupSnapshot {
   desktop: ExtDesktopState
   currentTab: ExtTabInfo | null
   kettuGroupTabCount: number
+  /** Number of tabs inside the Kettu group safe to close (excludes user-shared tabs). */
+  kettuGroupClosableCount: number
   attachedTabIds: number[]
 }
 
 export type PopupRequest =
-  | { type: 'popup:getSnapshot' }
+  | { type: 'popup:getSnapshot'; wake?: boolean }
   | { type: 'popup:shareTab'; tabId: number }
   | { type: 'popup:revokeTab'; tabId: number }
   | { type: 'popup:takeOver'; tabId?: number }
   | { type: 'popup:handBack'; tabId?: number }
   | { type: 'popup:detachTab'; tabId: number }
+  | { type: 'popup:closeKettuGroupTabs' }
   | { type: 'popup:reconnect' }
   | { type: 'popup:renameProfile'; profileName: string }
   | { type: 'popup:focusKettu' }

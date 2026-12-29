@@ -33,6 +33,8 @@ const copy = isZh
       errShareFailed: '共享失败，请确认 Kettu 桌面端已更新并重试。',
       kettuGroupLabel: 'Kettu 橙色标签组',
       activeTabs: (n: number) => `${n} 个标签活跃`,
+      closeAllTabs: '全部关闭',
+      closingAllTabs: '正在关闭…',
       agentOperating: (agent: string) => `${agent} 正在操作此标签`,
       lockedHint: '操作期间页面输入已锁定，点击「接管控制」可暂停智能体并接手',
       takeOver: '接管控制',
@@ -75,6 +77,8 @@ const copy = isZh
       errShareFailed: 'Could not share this tab. Please make sure Kettu desktop is up to date.',
       kettuGroupLabel: 'Kettu orange tab group',
       activeTabs: (n: number) => `${n} active ${n === 1 ? 'tab' : 'tabs'}`,
+      closeAllTabs: 'Close all',
+      closingAllTabs: 'Closing…',
       agentOperating: (agent: string) => `${agent} is using this tab`,
       lockedHint: 'Page input is locked while active. Click Take over to pause and take control.',
       takeOver: 'Take over',
@@ -185,6 +189,7 @@ function isShareableUrl(url: string): boolean {
 }
 
 let editingProfile = false
+let closingKettuGroup = false
 /** 防止快速连点共享/收回按钮，等待桌面端 stateSync 回推或兜底超时后解除。 */
 let pendingAction: 'share' | 'revoke' | null = null
 let pendingActionTimer: ReturnType<typeof setTimeout> | null = null
@@ -286,6 +291,50 @@ function renderSiteRow(snap: PopupSnapshot, subtitle?: string): HTMLElement {
   const row = el('div', { className: 'row-flex' }, iconWrap, textBox)
   row.style.gap = '9px'
   return row
+}
+
+function renderKettuGroupRow(snap: PopupSnapshot): HTMLElement {
+  const groupRow = el('div', { className: 'row-flex pop-group-row' })
+  const groupLeft = el(
+    'span',
+    { className: 'row-flex pop-group-row__left' },
+    el('span', { className: 'k-dot k-dot--fox' }),
+    el('span', { className: 'truncate', text: copy.kettuGroupLabel }),
+  )
+  const groupRight = el(
+    'span',
+    { className: 'row-flex pop-group-row__right' },
+    el('span', { className: 'pop-group-row__count', text: copy.activeTabs(snap.kettuGroupTabCount) }),
+  )
+  if (snap.kettuGroupClosableCount > 0) {
+    const clearBtn = el('button', {
+      className: 'k-btn k-btn--ghost pop-group-row__clear',
+      text: closingKettuGroup ? copy.closingAllTabs : copy.closeAllTabs,
+    })
+    clearBtn.type = 'button'
+    clearBtn.disabled = closingKettuGroup
+    clearBtn.addEventListener('click', () => {
+      if (closingKettuGroup) return
+      closingKettuGroup = true
+      render(snap)
+      void send({ type: 'popup:closeKettuGroupTabs' })
+        .then((next) => {
+          closingKettuGroup = false
+          if (next && typeof next === 'object') {
+            applySnapshot(next as PopupSnapshot)
+          } else {
+            void refresh()
+          }
+        })
+        .catch(() => {
+          closingKettuGroup = false
+          void refresh()
+        })
+    })
+    groupRight.append(clearBtn)
+  }
+  groupRow.append(groupLeft, groupRight)
+  return groupRow
 }
 
 function renderUpdateBar(currentVersion: string, latestVersion: string): HTMLElement {
@@ -392,7 +441,11 @@ function render(snap: PopupSnapshot): void {
       snap.lastError ? el('span', { text: `err: ${snap.lastError}` }) : null,
     )
 
-    body.append(info, openBtn, diag)
+    body.append(info, openBtn)
+    if (snap.kettuGroupClosableCount > 0) {
+      body.append(renderKettuGroupRow(snap))
+    }
+    body.append(diag)
     root.append(
       body,
       renderFoot(
@@ -590,23 +643,7 @@ function render(snap: PopupSnapshot): void {
     body.append(card)
   }
 
-  const groupRow = el('div', { className: 'row-flex' })
-  groupRow.style.justifyContent = 'space-between'
-  groupRow.style.fontSize = '12px'
-  groupRow.style.padding = '0 2px'
-  const groupLeft = el(
-    'span',
-    { className: 'row-flex' },
-    el('span', { className: 'k-dot k-dot--fox' }),
-    el('span', { text: copy.kettuGroupLabel }),
-  )
-  groupLeft.style.gap = '6px'
-  groupLeft.style.color = 'var(--muted)'
-  const groupRight = el('span', { text: copy.activeTabs(snap.kettuGroupTabCount) })
-  groupRight.style.fontWeight = '500'
-  groupRow.append(groupLeft, groupRight)
-
-  body.append(groupRow)
+  body.append(renderKettuGroupRow(snap))
 
   const extensionUpdate = snap.desktop.extensionUpdate
   const hasStoreUpdateUrl = Boolean(chrome.runtime?.getManifest?.().update_url)
@@ -641,14 +678,15 @@ function applySnapshot(snap: PopupSnapshot): void {
   render(snap)
 }
 
-async function refresh(): Promise<void> {
+async function refresh(wake = false): Promise<void> {
+  const req: PopupRequest = wake ? { type: 'popup:getSnapshot', wake: true } : { type: 'popup:getSnapshot' }
   try {
-    const snap = (await send({ type: 'popup:getSnapshot' })) as PopupSnapshot
+    const snap = (await send(req)) as PopupSnapshot
     applySnapshot(snap)
   } catch {
     // Service worker starting up; retry once shortly.
     setTimeout(() => {
-      void send({ type: 'popup:getSnapshot' })
+      void send(req)
         .then((snap) => applySnapshot(snap as PopupSnapshot))
         .catch(() => {})
     }, 250)
@@ -662,4 +700,4 @@ chrome.runtime.onMessage.addListener((msg: ServiceWorkerPushMessage) => {
   }
 })
 
-void refresh()
+void refresh(true)
