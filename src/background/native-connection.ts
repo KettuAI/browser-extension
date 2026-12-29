@@ -449,6 +449,11 @@ export class NativeConnectionManager {
     }
   }
 
+  /** Handles a popup snapshot poll: only an explicit popup-open wake resets offline backoff. */
+  handlePopupSnapshot(wake = false): void {
+    if (wake) this.handleBrowserActivity('popup')
+  }
+
   /** Stops all timers and listeners (used by tests). */
   dispose(): void {
     this.disposed = true

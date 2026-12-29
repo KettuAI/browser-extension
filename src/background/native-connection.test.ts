@@ -435,4 +435,30 @@ describe('NativeConnectionManager keepalive, fast reconnect, and diagnostics', (
     expect(h.ports).toHaveLength(2)
     h.manager.dispose()
   })
+
+  it('preserves offline backoff on passive popup refreshes while allowing popup-open wake', async () => {
+    const h = createHarness({
+      onOffline: () => h.manager.handlePopupSnapshot(false),
+      onDisconnect: () => h.manager.handlePopupSnapshot(false),
+    })
+    const offline: HostToExtensionMessage = {
+      type: 'host_offline', hostVersion: '0.1.0', ipcPath: '~/.kettu/browser.sock',
+      error: 'cannot connect to Kettu desktop', initiator: 'host', reason: 'connect_failed', exitCode: 0,
+    }
+    await h.manager.connect('startup', true)
+    for (const [i, delay] of [[0, 1_000], [1, 2_000], [2, 4_000]] as const) {
+      h.ports[i]!.emitMessage(offline)
+      h.ports[i]!.emitDisconnect()
+      expect(h.ports).toHaveLength(i + 1)
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(h.ports).toHaveLength(i + 1)
+      if (i < 2) await vi.advanceTimersByTimeAsync(1)
+    }
+    // Control: explicit popup open (wake=true) immediately reconnects without waiting for backoff.
+    h.manager.handlePopupSnapshot(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.ports).toHaveLength(4)
+    expect(h.ports[3]!.sent[0]).toMatchObject({ type: 'hello', reconnect: { trigger: 'popup' } })
+    h.manager.dispose()
+  })
 })

@@ -872,7 +872,7 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, _sender, sendResponse) 
   void (async () => {
     switch (req.type) {
       case 'popup:getSnapshot':
-        nativeConnection.handleBrowserActivity('popup')
+        nativeConnection.handlePopupSnapshot(req.wake === true)
         sendResponse(await buildPopupSnapshot())
         return
       case 'popup:shareTab': {
