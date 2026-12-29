@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { selectClosableKettuGroupTabIds, summarizeKettuGroupTabs } from './kettu-group'
+import {
+  isReusableKettuTabGroup,
+  selectClosableKettuGroupTabIds,
+  summarizeKettuGroupTabs,
+} from './kettu-group'
 
 describe('kettu-group closable tab selection', () => {
   it('selects only tabs in the Kettu tab group and excludes non-group user tabs', () => {
@@ -46,5 +50,13 @@ describe('kettu-group closable tab selection', () => {
       closableIds: [5, 6],
       closableCount: 2,
     })
+  })
+
+  it('rejects renamed or moved cached groups so new tabs never join a non-Kettu group', () => {
+    expect(isReusableKettuTabGroup({ windowId: 1, title: 'Kettu' }, 1)).toBe(true)
+    expect(isReusableKettuTabGroup({ windowId: 1, title: 'Work' }, 1)).toBe(false)
+    expect(isReusableKettuTabGroup({ windowId: 1, title: '' }, 1)).toBe(false)
+    expect(isReusableKettuTabGroup({ windowId: 1 }, 1)).toBe(false)
+    expect(isReusableKettuTabGroup({ windowId: 2, title: 'Kettu' }, 1)).toBe(false)
   })
 })

@@ -7,7 +7,7 @@ import {
   type BrowserNavigatorHints,
   type DetectedBrowserInfo,
 } from '../shared/browser-info'
-import { summarizeKettuGroupTabs } from '../shared/kettu-group'
+import { isReusableKettuTabGroup, summarizeKettuGroupTabs } from '../shared/kettu-group'
 import {
   EMPTY_DESKTOP_STATE,
   NATIVE_HOST_NAME,
@@ -110,8 +110,9 @@ async function isTabInKettuGroup(tab: chrome.tabs.Tab): Promise<boolean> {
   try {
     const group = await chrome.tabGroups.get(tab.groupId)
     const match = group.title === KETTU_GROUP_TITLE
-    if (match && tab.windowId !== undefined) {
-      kettuGroupByWindow.set(tab.windowId, group.id)
+    if (tab.windowId !== undefined) {
+      if (match) kettuGroupByWindow.set(tab.windowId, group.id)
+      else if (kettuGroupByWindow.get(tab.windowId) === group.id) kettuGroupByWindow.delete(tab.windowId)
     }
     return match
   } catch {
@@ -144,10 +145,11 @@ async function ensureKettuTabGroup(windowId: number, tabId: number): Promise<num
   if (cached !== undefined) {
     try {
       const existing = await chrome.tabGroups.get(cached)
-      if (existing.windowId === windowId) {
+      if (isReusableKettuTabGroup(existing, windowId, KETTU_GROUP_TITLE)) {
         const groupedId = await chrome.tabs.group({ groupId: existing.id, tabIds: [tabId] })
         return groupedId
       }
+      kettuGroupByWindow.delete(windowId)
     } catch {
       kettuGroupByWindow.delete(windowId)
     }
