@@ -140,6 +140,7 @@ interface HostOfflineContext {
   error: string
   exitCode: number | null
   uptimeMs: number | null
+  wasConnected: boolean
 }
 
 function normalizeInitiator(raw: unknown): ExtDisconnectInitiator {
@@ -535,15 +536,16 @@ export class NativeConnectionManager {
         this.hostVersion = msg.hostVersion
         this.ipcPath = msg.ipcPath
         this.lastError = msg.error
-        this.connected = false
-        this.connecting = false
         this.lastHostOffline = {
           initiator: msg.initiator ? normalizeInitiator(msg.initiator) : 'desktop',
           reason: typeof msg.reason === 'string' && msg.reason ? msg.reason : 'host_offline',
           error: msg.error,
           exitCode: typeof msg.exitCode === 'number' ? msg.exitCode : null,
           uptimeMs: typeof msg.uptimeMs === 'number' ? msg.uptimeMs : null,
+          wasConnected: this.connected || Boolean(this.lastHostOffline?.wasConnected),
         }
+        this.connected = false
+        this.connecting = false
         this.deps.onOffline?.({
           hostVersion: msg.hostVersion,
           ipcPath: msg.ipcPath,
@@ -722,9 +724,9 @@ export class NativeConnectionManager {
   private handlePortDisconnect(targetPort: NativePortLike, override?: DisconnectOverride): void {
     if (this.port !== targetPort) return
 
-    const wasConnected = this.connected
-    const runtimeErr = this.deps.getRuntimeLastError()
     const offline = this.lastHostOffline
+    const wasConnected = this.connected || Boolean(offline?.wasConnected)
+    const runtimeErr = this.deps.getRuntimeLastError()
 
     let resolved: DisconnectOverride
     if (override) {

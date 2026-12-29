@@ -401,4 +401,38 @@ describe('NativeConnectionManager keepalive, fast reconnect, and diagnostics', (
     expect(worker2.ports).toHaveLength(2)
     worker2.manager.dispose()
   })
+
+  it('preserves wasConnected across host_offline before port disconnect', async () => {
+    const h = createHarness()
+    await h.manager.connect('startup', true)
+    h.ports[0]!.emitMessage({
+      type: 'welcome',
+      appVersion: '0.1.88',
+      state: { ...EMPTY_DESKTOP_STATE, connected: true, appVersion: '0.1.88' },
+    })
+    const offlineMsg: HostToExtensionMessage = {
+      type: 'host_offline',
+      hostVersion: '0.1.0',
+      ipcPath: '~/.kettu/browser.sock',
+      error: 'Desktop IPC stream closed',
+      initiator: 'desktop',
+      reason: 'ipc_eof',
+    }
+    h.ports[0]!.emitMessage(offlineMsg)
+    expect(h.manager.isConnected).toBe(false)
+    h.ports[0]!.emitDisconnect()
+    expect(h.disconnects[0]).toMatchObject({ initiator: 'desktop', reason: 'ipc_eof', trigger: 'disconnect' })
+    expect(h.logs.at(-1)?.data).toMatchObject({ wasConnected: true })
+    await vi.advanceTimersByTimeAsync(250)
+    expect(h.ports).toHaveLength(2)
+
+    // Control: host_offline before welcome keeps wasConnected=false and avoids fast 250ms retry.
+    h.ports[1]!.emitMessage(offlineMsg)
+    h.ports[1]!.emitDisconnect()
+    expect(h.disconnects[1]).toMatchObject({ trigger: 'retry' })
+    expect(h.logs.at(-1)?.data).toMatchObject({ wasConnected: false })
+    await vi.advanceTimersByTimeAsync(250)
+    expect(h.ports).toHaveLength(2)
+    h.manager.dispose()
+  })
 })
