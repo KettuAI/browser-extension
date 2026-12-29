@@ -306,3 +306,31 @@ export async function inspectDebuggerDetachMessage(
     selfInitiated: false,
   }
 }
+
+/** Serializes async lifecycle operations per tabId while keeping other tabs concurrent. */
+export class TabOperationQueue {
+  private readonly pending = new Map<number, Promise<void>>()
+  activeTabIds(): number[] { return [...this.pending.keys()] }
+  run<T>(tabId: number, op: () => Promise<T>): Promise<T> {
+    const prev = this.pending.get(tabId) ?? Promise.resolve()
+    const next = prev.then(async () => {
+      try { return await op() } finally { if (this.pending.get(tabId) === done) this.pending.delete(tabId) }
+    })
+    const done = next.then(() => undefined, () => undefined)
+    this.pending.set(tabId, done)
+    return next
+  }
+}
+
+export interface BadgeClearApi { setBadgeText(details: { tabId?: number; text: string | null }): Promise<void> }
+
+/** Clears a per-tab badge override via `text: null` so the tab inherits global badge updates. */
+export async function clearTabBadgeOverride(action: BadgeClearApi, tabId: number): Promise<void> {
+  try { await action.setBadgeText({ tabId, text: null }) } catch {}
+}
+
+/** Serializes async updates so an earlier slow update cannot overwrite newer state. */
+export function createSerialQueue(): (task: () => Promise<void>) => Promise<void> {
+  let tail: Promise<void> = Promise.resolve()
+  return (task) => { const next = tail.then(task, task); tail = next.catch(() => {}); return next }
+}
