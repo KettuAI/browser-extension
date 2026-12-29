@@ -306,3 +306,18 @@ export async function inspectDebuggerDetachMessage(
     selfInitiated: false,
   }
 }
+
+/** Serializes async lifecycle operations per tabId while keeping other tabs concurrent. */
+export class TabOperationQueue {
+  private readonly pending = new Map<number, Promise<void>>()
+  activeTabIds(): number[] { return [...this.pending.keys()] }
+  run<T>(tabId: number, op: () => Promise<T>): Promise<T> {
+    const prev = this.pending.get(tabId) ?? Promise.resolve()
+    const next = prev.then(async () => {
+      try { return await op() } finally { if (this.pending.get(tabId) === done) this.pending.delete(tabId) }
+    })
+    const done = next.then(() => undefined, () => undefined)
+    this.pending.set(tabId, done)
+    return next
+  }
+}

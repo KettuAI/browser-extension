@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { EMPTY_DESKTOP_STATE, type ExtDesktopState } from './protocol'
 import {
+  TabOperationQueue,
   computeExtensionBadges,
   inspectDebuggerDetachMessage,
   resolveTabControlState,
@@ -374,5 +375,26 @@ describe('inspectDebuggerDetachMessage', () => {
     expect(goneOnCancel.tabActive).toBe(false)
     expect(goneOnCancel.windowFocused).toBe(false)
     expect(goneOnCancel.activeTabId).toBe(25)
+  })
+})
+
+describe('TabOperationQueue', () => {
+  it('serializes per-tab attach/detach without blocking other tabs or wedging on error', async () => {
+    const q = new TabOperationQueue()
+    const attached = new Set<number>()
+    const log: string[] = []
+    let release!: () => void
+    const a1 = q.run(10, async () => { log.push('a1:start'); await new Promise<void>((r) => { release = r }); attached.add(10); log.push('a1:done') })
+    const a2 = q.run(10, async () => { if (!attached.has(10)) log.push('a2:dup') })
+    const d1 = q.run(10, async () => { if (attached.delete(10)) log.push('d1:done') })
+    await q.run(20, async () => { log.push('t20:done') })
+    expect(log).toEqual(['a1:start', 't20:done'])
+    expect(q.activeTabIds()).toEqual([10])
+    release()
+    await Promise.all([a1, a2, d1])
+    expect(log).toEqual(['a1:start', 't20:done', 'a1:done', 'd1:done'])
+    expect([attached.has(10), q.activeTabIds()]).toEqual([false, []])
+    await expect(q.run(10, async () => { throw new Error('boom') })).rejects.toThrow('boom')
+    expect(await q.run(10, async () => 'ok')).toBe('ok')
   })
 })

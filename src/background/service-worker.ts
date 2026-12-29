@@ -19,6 +19,7 @@ import {
   type ServiceWorkerPushMessage,
 } from '../shared/protocol'
 import {
+  TabOperationQueue,
   computeExtensionBadges,
   inspectDebuggerDetachMessage,
   type DetachInspectProbes,
@@ -49,6 +50,7 @@ let profileName = 'Default'
 let desktopState: ExtDesktopState = { ...EMPTY_DESKTOP_STATE }
 
 const targetTracker = new TabTargetTracker()
+const debuggerQueue = new TabOperationQueue()
 const attachedTabs = new Set<number>()
 /** Tabs currently undergoing extension-initiated `chrome.debugger.detach` so `onDetach` never flags user takeover. */
 const selfDetachingTabs = new Set<number>()
@@ -313,7 +315,8 @@ async function setOverlayInjectingInTab(tabId: number, active: boolean): Promise
   }
 }
 
-async function attachDebugger(tabId: number): Promise<void> {
+const attachDebugger = (tabId: number) => debuggerQueue.run(tabId, () => attachDebuggerUnlocked(tabId))
+async function attachDebuggerUnlocked(tabId: number): Promise<void> {
   const pendingDetach = pendingDetachInspects.get(tabId)
   if (pendingDetach) {
     await pendingDetach
@@ -328,7 +331,8 @@ async function attachDebugger(tabId: number): Promise<void> {
   notifyPopups()
 }
 
-async function detachDebugger(tabId: number): Promise<void> {
+const detachDebugger = (tabId: number) => debuggerQueue.run(tabId, () => detachDebuggerUnlocked(tabId))
+async function detachDebuggerUnlocked(tabId: number): Promise<void> {
   if (!attachedTabs.has(tabId)) {
     overlayWorlds.delete(tabId)
     overlayStates.delete(tabId)
@@ -359,7 +363,7 @@ async function detachDebugger(tabId: number): Promise<void> {
 }
 
 async function detachAllDebuggers(): Promise<void> {
-  const ids = [...attachedTabs]
+  const ids = [...new Set([...attachedTabs, ...debuggerQueue.activeTabIds()])]
   await Promise.all(ids.map((id) => detachDebugger(id)))
 }
 
